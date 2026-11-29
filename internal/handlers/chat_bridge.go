@@ -76,6 +76,9 @@ func (h *ChatBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if mc.URL != "" {
 			provider.URL = mc.URL
 		}
+		if mc.Authorization != "" {
+			provider.Authorization = mc.Authorization
+		}
 	}
 
 	// Convert OpenAI chat request to Anthropic messages request.

@@ -78,6 +78,9 @@ func (h *ResponsesBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 		if mc.URL != "" {
 			provider.URL = mc.URL
 		}
+		if mc.Authorization != "" {
+			provider.Authorization = mc.Authorization
+		}
 	}
 
 	// Convert Responses request to chat request.

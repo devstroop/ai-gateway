@@ -144,8 +144,13 @@ func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if mc, ok := selected.ModelConfig(parsed.Model); ok && mc.URL != "" {
-		selected.URL = mc.URL
+	if mc, ok := selected.ModelConfig(parsed.Model); ok {
+		if mc.URL != "" {
+			selected.URL = mc.URL
+		}
+		if mc.Authorization != "" {
+			selected.Authorization = mc.Authorization
+		}
 	}
 
 	breaker := resilience.Get(selected.ID)

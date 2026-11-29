@@ -128,8 +128,13 @@ func (h *PassthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotImplemented, "not_configured", "No provider configured")
 		return
 	}
-	if mc, ok := provider.ModelConfig(routeModel); ok && mc.URL != "" {
-		provider.URL = mc.URL
+	if mc, ok := provider.ModelConfig(routeModel); ok {
+		if mc.URL != "" {
+			provider.URL = mc.URL
+		}
+		if mc.Authorization != "" {
+			provider.Authorization = mc.Authorization
+		}
 	}
 
 	// Apply routing normalization to the forwarded body so the upstream

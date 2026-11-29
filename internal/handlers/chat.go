@@ -191,6 +191,9 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if mc.URL != "" {
 			provider.URL = mc.URL
 		}
+		if mc.Authorization != "" {
+			provider.Authorization = mc.Authorization
+		}
 	}
 
 	upstreamURL := strings.TrimRight(strings.TrimSpace(provider.URL), "/")
