@@ -1,31 +1,119 @@
 package handlers
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/devstroop/ai-gateway/internal/admin"
+	"github.com/devstroop/ai-gateway/internal/config"
 	"github.com/devstroop/ai-gateway/internal/storage"
 )
 
-type AdminHandlers struct {
-	Store   *admin.Store
-	Runtime *storage.RuntimeSettings
+func deepCopyValue(v any) any {
+	switch val := v.(type) {
+	case *config.ModelConfig:
+		if val == nil {
+			return nil
+		}
+		cp := *val
+		return &cp
+	case config.ModelConfig:
+		return val
+	case map[string]any:
+		cp := make(map[string]any, len(val))
+		for k, vv := range val {
+			cp[k] = deepCopyValue(vv)
+		}
+		return cp
+	case map[string]string:
+		cp := make(map[string]string, len(val))
+		for k, vv := range val {
+			cp[k] = vv
+		}
+		return cp
+	case []any:
+		cp := make([]any, len(val))
+		for i, vv := range val {
+			cp[i] = deepCopyValue(vv)
+		}
+		return cp
+	case []string:
+		cp := make([]string, len(val))
+		copy(cp, val)
+		return cp
+	default:
+		return val
+	}
 }
 
-func NewAdminHandlers(store *admin.Store, runtime *storage.RuntimeSettings) *AdminHandlers {
-	return &AdminHandlers{Store: store, Runtime: runtime}
+func CloneConfig(cfg config.Config) config.Config {
+	providers := make([]config.ProviderConfig, len(cfg.Providers))
+	for i, p := range cfg.Providers {
+		models := make([]any, len(p.Models))
+		for j, m := range p.Models {
+			models[j] = deepCopyValue(m)
+		}
+		p.Models = models
+		providers[i] = p
+	}
+	cfg.Providers = providers
+	keys := make([]config.KeyConfig, len(cfg.Keys))
+	copy(keys, cfg.Keys)
+	cfg.Keys = keys
+	if cfg.ModelMap != nil {
+		mm := make(map[string]string, len(cfg.ModelMap))
+		for k, v := range cfg.ModelMap {
+			mm[k] = v
+		}
+		cfg.ModelMap = mm
+	}
+	if cfg.ModelPrefixes != nil {
+		mp := make([]string, len(cfg.ModelPrefixes))
+		copy(mp, cfg.ModelPrefixes)
+		cfg.ModelPrefixes = mp
+	}
+	return cfg
+}
+
+type AdminHandlers struct {
+	Store     *admin.Store
+	Runtime   *storage.RuntimeSettings
+	Cfg       config.Config
+	SharedCfg *atomic.Pointer[config.Config]
+	Providers []config.ProviderConfig
+	mu        sync.RWMutex
+}
+
+func NewAdminHandlers(store *admin.Store, runtime *storage.RuntimeSettings, cfg config.Config, sharedCfg *atomic.Pointer[config.Config]) *AdminHandlers {
+	providers := make([]config.ProviderConfig, len(cfg.EffectiveProviders()))
+	copy(providers, cfg.EffectiveProviders())
+	if sharedCfg == nil {
+		sharedCfg = new(atomic.Pointer[config.Config])
+	}
+	if sharedCfg.Load() == nil {
+		c := CloneConfig(cfg)
+		sharedCfg.Store(&c)
+	}
+	return &AdminHandlers{Store: store, Runtime: runtime, Cfg: cfg, SharedCfg: sharedCfg, Providers: providers}
 }
 
 func (h *AdminHandlers) Login(w http.ResponseWriter, r *http.Request) {
+	if h.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "no_storage", "storage unavailable")
+		return
+	}
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is supported")
 		return
@@ -70,6 +158,10 @@ func (h *AdminHandlers) Login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AdminHandlers) Session(w http.ResponseWriter, r *http.Request) {
+	if h.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "no_storage", "storage unavailable")
+		return
+	}
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only GET is supported")
 		return
@@ -84,8 +176,13 @@ func (h *AdminHandlers) Session(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "Session expired")
 		return
 	}
-	u, ok := h.Store.GetUser(sess.Username)
+	u, ok, err := h.Store.GetUser(sess.Username)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", "Failed to verify session")
+		return
+	}
 	if !ok {
+		h.Store.DeleteSession(c.Value)
 		writeError(w, http.StatusUnauthorized, "unauthorized", "User not found")
 		return
 	}
@@ -96,11 +193,16 @@ func (h *AdminHandlers) Session(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"username":   sess.Username,
+		"role":       u.Role,
 		"csrf_token": sess.CSRFToken,
 	})
 }
 
 func (h *AdminHandlers) Logout(w http.ResponseWriter, r *http.Request) {
+	if h.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "no_storage", "storage unavailable")
+		return
+	}
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is supported")
 		return
@@ -111,7 +213,8 @@ func (h *AdminHandlers) Logout(w http.ResponseWriter, r *http.Request) {
 	}
 	if c, err := r.Cookie("gw_admin_session"); err == nil {
 		if sess, ok := h.Store.GetSession(c.Value); ok {
-			if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(sess.CSRFToken)) != 1 {
+			supplied := r.Header.Get("X-CSRF-Token")
+			if supplied == "" || sess.CSRFToken == "" || subtle.ConstantTimeCompare([]byte(supplied), []byte(sess.CSRFToken)) != 1 {
 				writeError(w, http.StatusForbidden, "csrf", "Invalid CSRF token")
 				return
 			}
@@ -123,6 +226,10 @@ func (h *AdminHandlers) Logout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AdminHandlers) SetupStatus(w http.ResponseWriter, r *http.Request) {
+	if h.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "no_storage", "storage unavailable")
+		return
+	}
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only GET is supported")
 		return
@@ -134,6 +241,10 @@ func (h *AdminHandlers) SetupStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AdminHandlers) Setup(w http.ResponseWriter, r *http.Request) {
+	if h.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "no_storage", "storage unavailable")
+		return
+	}
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is supported")
 		return
@@ -165,6 +276,7 @@ func (h *AdminHandlers) Setup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, &http.Cookie{Name: "gw_admin_session", Value: sess.ID, Path: "/", HttpOnly: true, Secure: isHTTPS(r), SameSite: http.SameSiteLaxMode})
+	h.Store.RecordAudit(req.Username, "setup", "admin")
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"csrf_token": sess.CSRFToken})
 }
@@ -177,13 +289,650 @@ func (h *AdminHandlers) ListUsers(w http.ResponseWriter, r *http.Request) {
 	if !requireAdmin(h.Store, w, r) {
 		return
 	}
-	users := h.Store.ListUsers()
+	users, err := h.Store.ListUsersWithError()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "list_failed", err.Error())
+		return
+	}
 	out := make([]map[string]any, 0, len(users))
 	for _, u := range users {
 		out = append(out, map[string]any{"username": u.Username, "role": u.Role})
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"users": out})
+}
+
+func (h *AdminHandlers) ListSessions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only GET is supported")
+		return
+	}
+	if !requireAdmin(h.Store, w, r) {
+		return
+	}
+	sessions := h.Store.ListSessions()
+	out := make([]map[string]any, 0, len(sessions))
+	for _, s := range sessions {
+		masked := s.ID
+		if len(masked) > 8 {
+			masked = masked[:4] + "…" + masked[len(masked)-4:]
+		} else if masked != "" {
+			masked = "…"
+		}
+		out = append(out, map[string]any{
+			"id":         masked,
+			"username":   s.Username,
+			"expires_at": s.ExpiresAt,
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"sessions": out})
+}
+
+func (h *AdminHandlers) GetConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only GET is supported")
+		return
+	}
+	if !requireAdmin(h.Store, w, r) {
+		return
+	}
+	h.mu.RLock()
+	defaultModel := h.Cfg.DefaultModel
+	timeoutMs := h.Cfg.TimeoutMs
+	ownedBy := h.Cfg.OwnedBy
+	providers := make([]config.ProviderConfig, len(h.Providers))
+	copy(providers, h.Providers)
+	h.mu.RUnlock()
+	out := make([]map[string]any, 0, len(providers))
+	for _, p := range providers {
+		name := p.Name
+		if name == "" {
+			name = p.ID
+		}
+		out = append(out, map[string]any{
+			"id":                p.ID,
+			"name":              name,
+			"vendor":            p.Vendor,
+			"api_type":          p.APIType,
+			"models":            config.RedactModels(p.Models),
+			"url":               config.RedactURL(p.URL),
+			"proxy":             config.RedactURL(p.Proxy),
+			"has_authorization": p.Authorization != "",
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"default_model": defaultModel,
+		"timeout_ms":    timeoutMs,
+		"owned_by":      ownedBy,
+		"providers":     out,
+	})
+}
+
+func (h *AdminHandlers) ListLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only GET is supported")
+		return
+	}
+	if !requireAdmin(h.Store, w, r) {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"logs": h.Store.RecentLogs()})
+}
+
+func (h *AdminHandlers) GetUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only GET is supported")
+		return
+	}
+	if !requireAdmin(h.Store, w, r) {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"usage": h.Store.UsageStats()})
+}
+
+func (h *AdminHandlers) ListAudit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only GET is supported")
+		return
+	}
+	if !requireAdmin(h.Store, w, r) {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"audit": h.Store.RecentAudit()})
+}
+
+func (h *AdminHandlers) ListModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only GET is supported")
+		return
+	}
+	if !requireAdmin(h.Store, w, r) {
+		return
+	}
+	models, err := h.Store.ListCustomModelsWithError()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "list_failed", err.Error())
+		return
+	}
+	out := make([]map[string]any, 0, len(models))
+	for _, m := range models {
+		out = append(out, map[string]any{
+			"id":       m.ID,
+			"name":     m.Name,
+			"api_type": m.APIType,
+			"url":      config.RedactURL(m.URL),
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"models": out})
+}
+
+func (h *AdminHandlers) CreateModel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is supported")
+		return
+	}
+	if !requireAdmin(h.Store, w, r) {
+		return
+	}
+	var req struct {
+		ID               string   `json:"id"`
+		Name             string   `json:"name"`
+		Family           string   `json:"family"`
+		Providers        []string `json:"providers"`
+		APIType          string   `json:"api_type"`
+		URL              string   `json:"url"`
+		ContextWindow    int      `json:"context_window"`
+		MaxTokens        int      `json:"max_tokens"`
+		InputModalities  []string `json:"input_modalities"`
+		OutputModalities []string `json:"output_modalities"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.ID) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "id is required")
+		return
+	}
+	req.ID = strings.TrimSpace(req.ID)
+	if req.APIType != "" {
+		switch req.APIType {
+		case "chat-completions", "messages", "responses", "systemone", "embeddings", "moderations":
+		default:
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid api_type")
+			return
+		}
+	}
+	if req.URL != "" && !validateFetchURL(req.URL) {
+		writeError(w, http.StatusBadRequest, "invalid_url", "URL must use http or https with a valid host")
+		return
+	}
+	model := storage.AdminModel{
+		ID:               req.ID,
+		Name:             req.Name,
+		Family:           req.Family,
+		Providers:        req.Providers,
+		APIType:          req.APIType,
+		URL:              req.URL,
+		ContextWindow:    req.ContextWindow,
+		MaxTokens:        req.MaxTokens,
+		InputModalities:  req.InputModalities,
+		OutputModalities: req.OutputModalities,
+	}
+	// Best-effort: fetch upstream metadata if name not provided.
+	if model.Name == "" {
+		h.mu.RLock()
+		var prov config.ProviderConfig
+		found := false
+		for i := range h.Providers {
+			p := h.Providers[i]
+			for _, m := range p.Models {
+				if config.ModelID(m) == "*" {
+					prov = p
+					found = true
+					break
+				}
+			}
+			if found {
+				break
+			}
+		}
+		// No fallback: only fetch from a catch-all provider.
+		h.mu.RUnlock()
+		if found {
+			if meta, ok := fetchUpstreamModelMeta(r.Context(), prov, req.ID); ok {
+				if model.Name == "" {
+					model.Name = meta.Name
+				}
+				if model.Family == "" {
+					model.Family = meta.Family
+				}
+				// (upstream metadata does not provide api_type or url)
+				if model.ContextWindow == 0 {
+					model.ContextWindow = meta.ContextWindow
+				}
+				if model.MaxTokens == 0 {
+					model.MaxTokens = meta.MaxTokens
+				}
+			}
+		}
+	}
+	if err := h.Store.CreateCustomModel(model); err != nil {
+		writeError(w, http.StatusBadRequest, "create_failed", err.Error())
+		return
+	}
+	h.Store.RecordAudit(actorFromRequest(h.Store, r), "create_model", req.ID)
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(map[string]any{"id": req.ID})
+}
+
+func (h *AdminHandlers) DeleteModel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only DELETE is supported")
+		return
+	}
+	if !requireAdmin(h.Store, w, r) {
+		return
+	}
+	id := r.URL.Query().Get("id")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "id is required")
+		return
+	}
+	if err := h.Store.DeleteCustomModel(id); err != nil {
+		writeError(w, http.StatusBadRequest, "delete_failed", err.Error())
+		return
+	}
+	h.Store.RecordAudit(actorFromRequest(h.Store, r), "delete_model", id)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *AdminHandlers) ListApiKeys(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only GET is supported")
+		return
+	}
+	if !requireAdmin(h.Store, w, r) {
+		return
+	}
+	h.mu.RLock()
+	cfgKeys := make([]config.KeyConfig, len(h.Cfg.Keys))
+	copy(cfgKeys, h.Cfg.Keys)
+	h.mu.RUnlock()
+	out := make([]map[string]any, 0)
+	seen := map[string]bool{}
+	for _, k := range cfgKeys {
+		if seen[k.Name] {
+			continue
+		}
+		seen[k.Name] = true
+		out = append(out, map[string]any{"name": k.Name, "role": k.Role, "owner": k.Owner})
+	}
+	dbKeys, err := h.Store.ListApiKeysWithError()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "list_failed", err.Error())
+		return
+	}
+	for _, k := range dbKeys {
+		if seen[k.Name] {
+			continue
+		}
+		seen[k.Name] = true
+		out = append(out, map[string]any{"name": k.Name, "role": k.Role, "owner": k.Owner})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"keys": out})
+}
+
+func (h *AdminHandlers) CreateApiKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is supported")
+		return
+	}
+	if !requireAdmin(h.Store, w, r) {
+		return
+	}
+	var req struct {
+		Name  string `json:"name"`
+		Role  string `json:"role"`
+		Owner string `json:"owner"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "name is required")
+		return
+	}
+	h.mu.RLock()
+	cfgKeys := make([]config.KeyConfig, len(h.Cfg.Keys))
+	copy(cfgKeys, h.Cfg.Keys)
+	h.mu.RUnlock()
+	for _, k := range cfgKeys {
+		if k.Name == req.Name {
+			writeError(w, http.StatusConflict, "conflict", "api key name already exists")
+			return
+		}
+	}
+	dbKeys, err := h.Store.ListApiKeysWithError()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "list_failed", err.Error())
+		return
+	}
+	for _, k := range dbKeys {
+		if k.Name == req.Name {
+			writeError(w, http.StatusConflict, "conflict", "api key name already exists")
+			return
+		}
+	}
+	secret, err := h.Store.CreateApiKey(req.Name, req.Role, req.Owner)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "create_failed", err.Error())
+		return
+	}
+	h.Store.RecordAudit(actorFromRequest(h.Store, r), "create_api_key", req.Name)
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(map[string]any{"name": req.Name, "secret": secret})
+}
+
+func (h *AdminHandlers) DeleteApiKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only DELETE is supported")
+		return
+	}
+	if !requireAdmin(h.Store, w, r) {
+		return
+	}
+	name := r.URL.Query().Get("name")
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "name is required")
+		return
+	}
+	if err := h.Store.DeleteApiKey(name); err != nil {
+		writeError(w, http.StatusBadRequest, "delete_failed", err.Error())
+		return
+	}
+	h.Store.RecordAudit(actorFromRequest(h.Store, r), "delete_api_key", name)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *AdminHandlers) ListProviders(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only GET is supported")
+		return
+	}
+	if !requireAdmin(h.Store, w, r) {
+		return
+	}
+	h.mu.RLock()
+	providers := make([]config.ProviderConfig, len(h.Providers))
+	copy(providers, h.Providers)
+	h.mu.RUnlock()
+	out := make([]map[string]any, 0, len(providers))
+	for _, p := range providers {
+		name := p.Name
+		if name == "" {
+			name = p.ID
+		}
+		out = append(out, map[string]any{
+			"id":                p.ID,
+			"name":              name,
+			"vendor":            p.Vendor,
+			"api_type":          p.APIType,
+			"models":            config.RedactModels(p.Models),
+			"url":               config.RedactURL(p.URL),
+			"proxy":             config.RedactURL(p.Proxy),
+			"has_authorization": p.Authorization != "",
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"providers": out})
+}
+
+func (h *AdminHandlers) CreateProvider(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is supported")
+		return
+	}
+	if !requireAdmin(h.Store, w, r) {
+		return
+	}
+	var p config.ProviderConfig
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON")
+		return
+	}
+	if p.ID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "id is required")
+		return
+	}
+	if p.URL != "" && !validateFetchURL(p.URL) {
+		writeError(w, http.StatusBadRequest, "invalid_url", "URL must use http or https with a valid host")
+		return
+	}
+	if p.Proxy != "" && !validateFetchURL(p.Proxy) {
+		writeError(w, http.StatusBadRequest, "invalid_proxy", "Proxy must use http or https with a valid host")
+		return
+	}
+	if !validateModelURLs(p.Models) {
+		writeError(w, http.StatusBadRequest, "invalid_model_url", "Model URL must use http or https with a valid host")
+		return
+	}
+	h.mu.Lock()
+	for _, existing := range h.Providers {
+		if existing.ID == p.ID {
+			h.mu.Unlock()
+			writeError(w, http.StatusConflict, "conflict", "provider id already exists")
+			return
+		}
+	}
+	for _, existing := range h.Cfg.Providers {
+		if existing.ID == p.ID {
+			h.mu.Unlock()
+			writeError(w, http.StatusConflict, "conflict", "provider id already exists")
+			return
+		}
+	}
+	tmpCfg := config.Config{Providers: append([]config.ProviderConfig{}, h.Cfg.Providers...), TimeoutMs: 30000, Server: config.ServerConfig{Host: "localhost", Port: 8080}}
+	tmpCfg.Providers = append(tmpCfg.Providers, p)
+	if err := tmpCfg.Validate(); err != nil {
+		h.mu.Unlock()
+		writeError(w, http.StatusBadRequest, "invalid_provider", err.Error())
+		return
+	}
+	h.Providers = append(h.Providers, p)
+	h.Cfg.Providers = append(h.Cfg.Providers, p)
+	if h.SharedCfg != nil {
+		c := CloneConfig(h.Cfg)
+		h.SharedCfg.Store(&c)
+	}
+	h.mu.Unlock()
+	invalidateUpstreamCache()
+	h.Store.RecordAudit(actorFromRequest(h.Store, r), "create_provider", p.ID)
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(map[string]any{"id": p.ID})
+}
+
+func (h *AdminHandlers) UpdateProvider(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPut {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only PUT is supported")
+		return
+	}
+	if !requireAdmin(h.Store, w, r) {
+		return
+	}
+	id := r.URL.Query().Get("id")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "id is required")
+		return
+	}
+	var req struct {
+		Name          string         `json:"name"`
+		Vendor        string         `json:"vendor"`
+		APIType       config.ApiType `json:"api_type"`
+		Models        []any          `json:"models"`
+		URL           *string        `json:"url"`
+		Proxy         *string        `json:"proxy"`
+		Authorization *string        `json:"authorization"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON")
+		return
+	}
+	if req.URL != nil && *req.URL != "" && !validateFetchURL(*req.URL) {
+		writeError(w, http.StatusBadRequest, "invalid_url", "URL must use http or https with a valid host")
+		return
+	}
+	if req.Proxy != nil && *req.Proxy != "" && !validateFetchURL(*req.Proxy) {
+		writeError(w, http.StatusBadRequest, "invalid_proxy", "Proxy must use http or https with a valid host")
+		return
+	}
+	if req.Models != nil && !validateModelURLs(req.Models) {
+		writeError(w, http.StatusBadRequest, "invalid_model_url", "Model URL must use http or https with a valid host")
+		return
+	}
+	p := config.ProviderConfig{ID: id}
+	h.mu.Lock()
+	updated := false
+	var existing config.ProviderConfig
+	var hasExisting bool
+	for _, e := range h.Providers {
+		if e.ID == id {
+			existing = e
+			hasExisting = true
+			break
+		}
+	}
+	if hasExisting {
+		p.Name = existing.Name
+		p.Vendor = existing.Vendor
+		p.APIType = existing.APIType
+		p.Models = existing.Models
+		p.URL = existing.URL
+		p.Proxy = existing.Proxy
+		p.Authorization = existing.Authorization
+	}
+	if req.Name != "" {
+		p.Name = req.Name
+	}
+	if req.Vendor != "" {
+		p.Vendor = req.Vendor
+	}
+	if req.APIType != "" {
+		p.APIType = req.APIType
+	}
+	if req.Models != nil {
+		p.Models = req.Models
+	}
+	if req.URL != nil {
+		p.URL = *req.URL
+	}
+	if req.Proxy != nil {
+		p.Proxy = *req.Proxy
+	}
+	if req.Authorization != nil {
+		p.Authorization = *req.Authorization
+	}
+	// Validate resulting config.
+	tmpCfg := config.Config{Providers: []config.ProviderConfig{}, TimeoutMs: 30000, Server: config.ServerConfig{Host: "localhost", Port: 8080}}
+	tmpCfg.Providers = append([]config.ProviderConfig{}, h.Cfg.Providers...)
+	foundTmp := false
+	for i, cp := range tmpCfg.Providers {
+		if cp.ID == id {
+			tmpCfg.Providers[i] = p
+			foundTmp = true
+			break
+		}
+	}
+	if !foundTmp {
+		tmpCfg.Providers = append(tmpCfg.Providers, p)
+	}
+	if err := tmpCfg.Validate(); err != nil {
+		h.mu.Unlock()
+		writeError(w, http.StatusBadRequest, "invalid_provider", err.Error())
+		return
+	}
+	for i, existing := range h.Providers {
+		if existing.ID == id {
+			if req.Authorization == nil {
+				p.Authorization = existing.Authorization
+			} else {
+				p.Authorization = *req.Authorization
+			}
+			h.Providers[i] = p
+			found := false
+			for j, cp := range h.Cfg.Providers {
+				if cp.ID == id {
+					h.Cfg.Providers[j] = p
+					found = true
+					break
+				}
+			}
+			if !found {
+				h.Cfg.Providers = append(h.Cfg.Providers, p)
+			}
+			if h.SharedCfg != nil {
+				c := CloneConfig(h.Cfg)
+				h.SharedCfg.Store(&c)
+			}
+			updated = true
+			break
+		}
+	}
+	h.mu.Unlock()
+	if !updated {
+		writeError(w, http.StatusNotFound, "not_found", "provider not found")
+		return
+	}
+	invalidateUpstreamCache()
+	h.Store.RecordAudit(actorFromRequest(h.Store, r), "update_provider", id)
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{"id": p.ID})
+}
+
+func (h *AdminHandlers) DeleteProvider(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only DELETE is supported")
+		return
+	}
+	if !requireAdmin(h.Store, w, r) {
+		return
+	}
+	id := r.URL.Query().Get("id")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "id is required")
+		return
+	}
+	h.mu.Lock()
+	deleted := false
+	for i, existing := range h.Providers {
+		if existing.ID == id {
+			h.Providers = append(h.Providers[:i], h.Providers[i+1:]...)
+			for j, cp := range h.Cfg.Providers {
+				if cp.ID == id {
+					h.Cfg.Providers = append(h.Cfg.Providers[:j], h.Cfg.Providers[j+1:]...)
+					break
+				}
+			}
+			if h.SharedCfg != nil {
+				c := CloneConfig(h.Cfg)
+				h.SharedCfg.Store(&c)
+			}
+			deleted = true
+			break
+		}
+	}
+	h.mu.Unlock()
+	if !deleted {
+		writeError(w, http.StatusNotFound, "not_found", "provider not found")
+		return
+	}
+	invalidateUpstreamCache()
+	h.Store.RecordAudit(actorFromRequest(h.Store, r), "delete_provider", id)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *AdminHandlers) CreateUser(w http.ResponseWriter, r *http.Request) {
@@ -208,10 +957,14 @@ func (h *AdminHandlers) CreateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "create_failed", err.Error())
 		return
 	}
+	h.Store.RecordAudit(actorFromRequest(h.Store, r), "create_user", req.Username)
 	w.WriteHeader(http.StatusCreated)
 }
 
 func adminSessionFromRequest(store *admin.Store, r *http.Request) (admin.Session, bool) {
+	if store == nil {
+		return admin.Session{}, false
+	}
 	c, err := r.Cookie("gw_admin_session")
 	if err != nil {
 		return admin.Session{}, false
@@ -219,7 +972,18 @@ func adminSessionFromRequest(store *admin.Store, r *http.Request) (admin.Session
 	return store.GetSession(c.Value)
 }
 
+func actorFromRequest(store *admin.Store, r *http.Request) string {
+	if sess, ok := adminSessionFromRequest(store, r); ok && sess.Username != "" {
+		return sess.Username
+	}
+	return "admin"
+}
+
 func requireAdmin(store *admin.Store, w http.ResponseWriter, r *http.Request) bool {
+	if store == nil {
+		writeError(w, http.StatusServiceUnavailable, "no_storage", "storage unavailable")
+		return false
+	}
 	if !validRequestOrigin(r) {
 		writeError(w, http.StatusForbidden, "invalid_origin", "Invalid request origin")
 		return false
@@ -229,14 +993,19 @@ func requireAdmin(store *admin.Store, w http.ResponseWriter, r *http.Request) bo
 		writeError(w, http.StatusUnauthorized, "unauthorized", "Admin login required")
 		return false
 	}
-	u, ok := store.GetUser(sess.Username)
+	u, ok, err := store.GetUser(sess.Username)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", "Failed to verify session")
+		return false
+	}
 	if !ok || u.Role != "admin" {
 		writeError(w, http.StatusForbidden, "forbidden", "Admin role required")
 		return false
 	}
 	// CSRF check for state-changing methods
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(sess.CSRFToken)) != 1 {
+		supplied := r.Header.Get("X-CSRF-Token")
+		if supplied == "" || sess.CSRFToken == "" || subtle.ConstantTimeCompare([]byte(supplied), []byte(sess.CSRFToken)) != 1 {
 			writeError(w, http.StatusForbidden, "csrf", "Invalid CSRF token")
 			return false
 		}
@@ -368,6 +1137,41 @@ func (h *AdminHandlers) DeleteRuntime(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (h *AdminHandlers) FetchProviderModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is supported")
+		return
+	}
+	if !requireAdmin(h.Store, w, r) {
+		return
+	}
+	var req struct {
+		URL           string `json:"url"`
+		Authorization string `json:"authorization"`
+		Proxy         string `json:"proxy"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON")
+		return
+	}
+	if !validateFetchURL(req.URL) {
+		writeError(w, http.StatusBadRequest, "invalid_url", "URL must use http or https with a valid host")
+		return
+	}
+	if req.Proxy != "" && !validateFetchURL(req.Proxy) {
+		writeError(w, http.StatusBadRequest, "invalid_proxy", "Proxy must use http or https with a valid host")
+		return
+	}
+	p := config.ProviderConfig{ID: "preview", URL: req.URL, Authorization: req.Authorization, Proxy: req.Proxy, Models: []any{"*"}}
+	models := fetchUpstreamModels(r.Context(), p, nil)
+	if models == nil {
+		models = []string{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"models": models})
+}
+
 func trustProxy() bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv("GATEWAY_TRUST_PROXY")))
 	return v == "1" || v == "true" || v == "yes"
@@ -383,11 +1187,178 @@ func isHTTPS(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
+func validateModelURLs(models []any) bool {
+	for _, m := range models {
+		var u string
+		switch v := m.(type) {
+		case config.ModelConfig:
+			u = v.URL
+		case map[string]any:
+			if val, ok := v["url"].(string); ok {
+				u = val
+			}
+		case map[string]string:
+			u = v["url"]
+		case *config.ModelConfig:
+			if v != nil {
+				u = v.URL
+			}
+		default:
+			// Generic fallback: round-trip through JSON to extract a url field.
+			if b, err := json.Marshal(v); err == nil {
+				var mm map[string]any
+				if json.Unmarshal(b, &mm) == nil {
+					if val, ok := mm["url"].(string); ok {
+						u = val
+					}
+				}
+			}
+		}
+		if u != "" && !validateFetchURL(u) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateFetchURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	host := u.Hostname()
+	ips := []net.IP{}
+	if ip := net.ParseIP(host); ip != nil {
+		ips = append(ips, ip)
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		resolver := &net.Resolver{PreferGo: true}
+		resolved, err := resolver.LookupIP(ctx, "ip", host)
+		if err != nil || len(resolved) == 0 {
+			return false
+		}
+		ips = resolved
+	}
+	for _, ip := range ips {
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
+		}
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			return false
+		}
+	}
+	return true
+}
+
+func fetchUpstreamModelMeta(ctx context.Context, p config.ProviderConfig, modelID string) (storage.AdminModel, bool) {
+	if !validateFetchURL(p.URL) {
+		return storage.AdminModel{}, false
+	}
+	if p.Proxy != "" && !validateFetchURL(p.Proxy) {
+		return storage.AdminModel{}, false
+	}
+	base := strings.TrimRight(strings.TrimSpace(p.URL), "/")
+	if base == "" {
+		return storage.AdminModel{}, false
+	}
+	endpoint := base
+	if !strings.HasSuffix(endpoint, "/models") {
+		endpoint += "/models"
+	}
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return storage.AdminModel{}, false
+	}
+	if p.Authorization != "" {
+		req.Header.Set("Authorization", p.Authorization)
+		if strings.HasPrefix(p.Authorization, "Bearer ") {
+			req.Header.Set("x-api-key", strings.TrimSpace(strings.TrimPrefix(p.Authorization, "Bearer ")))
+		} else {
+			req.Header.Set("x-api-key", p.Authorization)
+		}
+	}
+	transport := upstreamTransport(p)
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return http.ErrUseLastResponse
+		}
+		if !validateFetchURL(req.URL.String()) {
+			return fmt.Errorf("redirect target not allowed")
+		}
+		return nil
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return storage.AdminModel{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return storage.AdminModel{}, false
+	}
+	var payload struct {
+		Data   []map[string]any `json:"data"`
+		Models []map[string]any `json:"models"`
+	}
+	limited := io.LimitReader(resp.Body, 1<<20)
+	if err := json.NewDecoder(limited).Decode(&payload); err != nil {
+		return storage.AdminModel{}, false
+	}
+	candidates := append([]map[string]any{}, payload.Data...)
+	candidates = append(candidates, payload.Models...)
+	for _, c := range candidates {
+		id := fmt.Sprintf("%v", c["id"])
+		if id == "" || id == "<nil>" {
+			id = fmt.Sprintf("%v", c["name"])
+		}
+		if id != modelID {
+			continue
+		}
+		m := storage.AdminModel{ID: modelID}
+		if v, ok := c["name"].(string); ok {
+			m.Name = v
+		}
+		if v, ok := c["family"].(string); ok {
+			m.Family = v
+		}
+		if v, ok := c["context_window"].(float64); ok {
+			m.ContextWindow = int(v)
+		}
+		if v, ok := c["max_tokens"].(float64); ok {
+			m.MaxTokens = int(v)
+		}
+		return m, true
+	}
+	return storage.AdminModel{}, false
+}
+
 func validRequestOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
+	referer := r.Header.Get("Referer")
+	if origin == "" && referer == "" {
+		// Require an Origin/Referer for unsafe methods even without a session
+		// cookie (login/setup) to prevent CSRF on unauthenticated endpoints.
+		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+			return true
+		}
+		return false
+	}
 	if origin == "" {
-		// Non-browser clients (curl, server-to-server) may omit Origin.
-		return true
+		// Fall back to Referer host only.
+		if u, err := url.Parse(referer); err == nil && u.Scheme != "" && u.Host != "" {
+			origin = u.Scheme + "://" + u.Host
+		} else {
+			if _, err := r.Cookie("gw_admin_session"); err == nil {
+				return false
+			}
+			return true
+		}
 	}
 	u, err := url.Parse(origin)
 	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil {
@@ -400,6 +1371,12 @@ func validRequestOrigin(r *http.Request) bool {
 	if isHTTPS(r) {
 		scheme = "https"
 	}
-	expected := scheme + "://" + r.Host
+	host := r.Host
+	if trustProxy() {
+		if fh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fh != "" {
+			host = fh
+		}
+	}
+	expected := scheme + "://" + host
 	return strings.EqualFold(u.Scheme+"://"+u.Host, expected)
 }
