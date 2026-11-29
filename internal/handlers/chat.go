@@ -253,10 +253,6 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	reqCtx := r.Context()
 	var cancel context.CancelFunc
-	timeout := cfg.Timeout()
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
 
 	isStream := false
 	var parsed map[string]any
@@ -272,9 +268,15 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	reqCtx, cancel = context.WithTimeout(reqCtx, timeout)
-	if cancel != nil {
-		defer cancel()
+	if !isStream {
+		timeout := cfg.Timeout()
+		if timeout <= 0 {
+			timeout = 30 * time.Second
+		}
+		reqCtx, cancel = context.WithTimeout(reqCtx, timeout)
+		if cancel != nil {
+			defer cancel()
+		}
 	}
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, target, bytes.NewReader(body))

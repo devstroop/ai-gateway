@@ -113,6 +113,10 @@ func upstreamTransport(p config.ProviderConfig) *http.Transport {
 			if len(proxySet) > 0 {
 				allKnown := true
 				for _, ip := range ips {
+					if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+						allKnown = false
+						break
+					}
 					if !proxySet[normalizeIP(ip)] {
 						allKnown = false
 						break

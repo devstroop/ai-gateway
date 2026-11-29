@@ -300,6 +300,24 @@ type KeyConfig struct {
 	Owner   string `toml:"owner"`
 }
 
+func (k KeyConfig) MarshalJSON() ([]byte, error) {
+	type alias struct {
+		Name    string `json:"name"`
+		Key     string `json:"key"`
+		KeyHash string `json:"key_hash"`
+		Role    string `json:"role"`
+		Owner   string `json:"owner"`
+	}
+	a := alias{Name: k.Name, Role: k.Role, Owner: k.Owner}
+	if k.Key != "" {
+		a.Key = "[REDACTED]"
+	}
+	if k.KeyHash != "" {
+		a.KeyHash = "[REDACTED]"
+	}
+	return json.Marshal(a)
+}
+
 type Config struct {
 	Server   ServerConfig `toml:"server"`
 	LogLevel string       `toml:"log_level"`

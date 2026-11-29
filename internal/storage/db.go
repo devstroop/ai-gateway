@@ -33,6 +33,8 @@ func Open(path string) (*DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
+	// Restrict DB file permissions; ignore errors for in-memory/missing paths.
+	_ = os.Chmod(path, 0o600)
 	db.SetMaxOpenConns(1)
 	// Busy timeout + WAL for better concurrency.
 	if _, err := db.Exec(`PRAGMA busy_timeout = 5000`); err != nil {
