@@ -57,7 +57,6 @@ func upstreamTransport(p config.ProviderConfig) *http.Transport {
 		}
 	}
 	base.DialTLSContext = nil
-	base.DialTLS = nil
 	base.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -494,7 +493,7 @@ func fetchUpstreamModels(ctx context.Context, p config.ProviderConfig, logger *s
 			cacheNegative(cacheKey)
 			return []string(nil), nil
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			if logger != nil {
 				logger.Warn("upstream models fetch non-2xx", "provider", p.ID, "status", resp.StatusCode)

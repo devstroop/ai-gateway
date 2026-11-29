@@ -19,7 +19,7 @@ func (db *DB) ListAdminUsers() ([]AdminUser, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := make([]AdminUser, 0)
 	for rows.Next() {
 		var u AdminUser
@@ -90,7 +90,7 @@ func (db *DB) ListAdminModels() ([]AdminModel, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := make([]AdminModel, 0)
 	for rows.Next() {
 		var id, data string
@@ -169,7 +169,7 @@ func (db *DB) ListAdminApiKeys() ([]AdminApiKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := make([]AdminApiKey, 0)
 	for rows.Next() {
 		var k AdminApiKey

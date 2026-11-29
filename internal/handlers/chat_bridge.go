@@ -184,7 +184,6 @@ func (h *ChatBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	upstreamURL := strings.TrimRight(strings.TrimSpace(provider.URL), "/")
-	const msgSuffix = "/messages"
 	// Reuse an existing /vN version segment instead of duplicating it.
 	segs := strings.Split(upstreamURL, "/")
 	last := ""

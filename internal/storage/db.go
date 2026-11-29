@@ -120,12 +120,12 @@ func migrate(db *sql.DB) error {
 		for crows.Next() {
 			var c string
 			if err := crows.Scan(&c); err != nil {
-				crows.Close()
+				_ = crows.Close()
 				return fmt.Errorf("migrate pragma scan: %w", err)
 			}
 			cols[c] = true
 		}
-		crows.Close()
+		_ = crows.Close()
 		if err := crows.Err(); err != nil {
 			return fmt.Errorf("migrate pragma rows: %w", err)
 		}

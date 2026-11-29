@@ -1298,7 +1298,7 @@ func fetchUpstreamModelMeta(ctx context.Context, p config.ProviderConfig, modelI
 	if err != nil {
 		return storage.AdminModel{}, false
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return storage.AdminModel{}, false
 	}
