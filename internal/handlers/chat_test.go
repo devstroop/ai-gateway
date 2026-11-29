@@ -12,7 +12,7 @@ import (
 
 func TestChatProxy(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/chat/completions" {
+		if r.URL.Path != "/v1/chat/completions" {
 			t.Fatalf("path = %s", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -26,12 +26,12 @@ func TestChatProxy(t *testing.T) {
 		ID:            "default",
 		Vendor:        "openai",
 		APIType:       config.ApiTypeChatCompletions,
-		Models:        []string{"*"},
+		Models:        []any{"*"},
 		URL:           upstream.URL,
 		Authorization: "Bearer test",
 	}}
 
-	h := NewChatHandler(cfg, nil)
+	h := NewChatHandler(cfg, nil, nil)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o-mini","messages":[]}`))
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
