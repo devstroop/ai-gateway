@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/devstroop/ai-gateway/internal/config"
@@ -15,21 +16,33 @@ import (
 )
 
 type ResponsesBridgeHandler struct {
-	Cfg    config.Config
-	Logger *slog.Logger
+	Cfg       config.Config
+	SharedCfg *atomic.Pointer[config.Config]
+	Logger    *slog.Logger
 }
 
-func NewResponsesBridgeHandler(cfg config.Config, logger *slog.Logger) *ResponsesBridgeHandler {
+func NewResponsesBridgeHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger) *ResponsesBridgeHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &ResponsesBridgeHandler{Cfg: cfg, Logger: logger}
+	if sharedCfg == nil {
+		sharedCfg = new(atomic.Pointer[config.Config])
+		c := CloneConfig(cfg)
+		sharedCfg.Store(&c)
+	}
+	return &ResponsesBridgeHandler{Cfg: cfg, SharedCfg: sharedCfg, Logger: logger}
 }
 
 func (h *ResponsesBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is supported")
 		return
+	}
+	cfg := h.Cfg
+	if h.SharedCfg != nil {
+		if p := h.SharedCfg.Load(); p != nil {
+			cfg = *p
+		}
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32*1024*1024))
 	if err != nil {
@@ -47,17 +60,24 @@ func (h *ResponsesBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 	}
 	model, _ := req["model"].(string)
 	if model == "" {
-		model = h.Cfg.DefaultModel
+		model = cfg.DefaultModel
 	}
 	if stream, _ := req["stream"].(bool); stream {
 		writeError(w, http.StatusNotImplemented, "streaming_not_supported", "Streaming is not supported for bridged providers")
 		return
 	}
 
-	provider, ok := selectProvider(h.Cfg, model)
+	provider, ok := selectProvider(cfg, model)
 	if !ok {
 		writeError(w, http.StatusNotImplemented, "not_configured", "No chat provider configured")
 		return
+	}
+
+	// Apply per-model URL override if present.
+	if mc, ok := provider.ModelConfig(model); ok {
+		if mc.URL != "" {
+			provider.URL = mc.URL
+		}
 	}
 
 	// Convert Responses request to chat request.
@@ -154,7 +174,28 @@ func (h *ResponsesBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	upstreamURL := strings.TrimRight(provider.URL, "/") + "/chat/completions"
+	upstreamURL := strings.TrimRight(strings.TrimSpace(provider.URL), "/")
+	const chatSuffix = "/chat/completions"
+	if !strings.HasSuffix(upstreamURL, chatSuffix) {
+		parts := strings.Split(upstreamURL, "/")
+		last := ""
+		if len(parts) > 0 {
+			last = parts[len(parts)-1]
+		}
+		isVersion := len(last) > 1 && last[0] == 'v'
+		if isVersion {
+			for _, c := range last[1:] {
+				if c < '0' || c > '9' {
+					isVersion = false
+					break
+				}
+			}
+		}
+		if !isVersion {
+			upstreamURL += "/v1"
+		}
+		upstreamURL += chatSuffix
+	}
 	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upstreamURL, bytes.NewReader(reqBody))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to build request")
@@ -164,7 +205,7 @@ func (h *ResponsesBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 	if auth := provider.Authorization; auth != "" {
 		httpReq.Header.Set("Authorization", auth)
 	}
-	client, err := proxy.NewClient(provider.Proxy, h.Cfg.Timeout())
+	client, err := proxy.NewClient(provider.Proxy, cfg.Timeout())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to build client")
 		return
