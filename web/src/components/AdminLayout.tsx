@@ -1,5 +1,5 @@
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AppShell } from '@astryxdesign/core/AppShell'
 import { SideNav, SideNavItem } from '@astryxdesign/core/SideNav'
@@ -26,6 +26,13 @@ export default function AdminLayout() {
   const qc = useQueryClient()
   const showToast = useToast()
   const session = useQuery({ queryKey: ['admin-session'], queryFn: fetchAdminSession, retry: false })
+  useEffect(() => {
+    const status = (session.error as { status?: number } | null)?.status
+    if (!session.isPending && session.isError && status === 401) {
+      navigate('/login', { replace: true })
+    }
+  }, [session.isPending, session.isError, session.error, navigate])
+
   const health = useQuery({ queryKey: ['health'], queryFn: () => apiFetch<{ status?: string }>('/health') })
   const toggleTheme = () => setMode(mode === 'light' ? 'dark' : mode === 'dark' ? 'system' : 'light')
   const username = session.data?.username ?? 'Admin'
