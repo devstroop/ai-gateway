@@ -15,6 +15,7 @@ import (
 	"strconv"
 
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/devstroop/ai-gateway/internal/config"
@@ -28,14 +29,20 @@ const maxResponseBodyBytes = 100 * 1024 * 1024
 var errRequestBodyTooLarge = errors.New("request body too large")
 
 type ChatHandler struct {
-	Cfg    config.Config
-	Logger *slog.Logger
-	Client *http.Client
+	Cfg       config.Config
+	SharedCfg *atomic.Pointer[config.Config]
+	Logger    *slog.Logger
+	Client    *http.Client
 }
 
-func NewChatHandler(cfg config.Config, logger *slog.Logger) *ChatHandler {
+func NewChatHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger) *ChatHandler {
 	if logger == nil {
 		logger = slog.Default()
+	}
+	if sharedCfg == nil {
+		sharedCfg = new(atomic.Pointer[config.Config])
+		c := CloneConfig(cfg)
+		sharedCfg.Store(&c)
 	}
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{
@@ -49,8 +56,9 @@ func NewChatHandler(cfg config.Config, logger *slog.Logger) *ChatHandler {
 		DisableCompression:    true,
 	}
 	return &ChatHandler{
-		Cfg:    cfg,
-		Logger: logger,
+		Cfg:       cfg,
+		SharedCfg: sharedCfg,
+		Logger:    logger,
 		Client: &http.Client{
 			Transport: transport,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -67,9 +75,16 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	cfg := h.Cfg
+	if h.SharedCfg != nil {
+		if p := h.SharedCfg.Load(); p != nil {
+			cfg = *p
+		}
+	}
+
 	hasChatProvider := false
-	for _, p := range h.Cfg.EffectiveProviders() {
-		if p.APIType == "" || p.APIType == config.ApiTypeChatCompletions {
+	for _, p := range cfg.EffectiveProviders() {
+		if p.APIType == "" || p.APIType == config.ApiTypeChatCompletions || p.APIType == config.ApiTypeSystemone {
 			hasChatProvider = true
 			break
 		}
@@ -79,7 +94,7 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	readTimeout := h.Cfg.Timeout()
+	readTimeout := cfg.Timeout()
 	if readTimeout <= 0 {
 		readTimeout = 30 * time.Second
 	}
@@ -136,7 +151,7 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	requestedModel := routeModel
 	if routeModel == "" {
-		routeModel = h.Cfg.DefaultModel
+		routeModel = cfg.DefaultModel
 	}
 	if routeModel == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "model is required")
@@ -145,7 +160,7 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Apply at most one matching prefix (the longest) to avoid cascading
 	// transformations.
 	best := ""
-	for _, p := range h.Cfg.ModelPrefixes {
+	for _, p := range cfg.ModelPrefixes {
 		if p == "" {
 			continue
 		}
@@ -157,7 +172,7 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		routeModel = strings.TrimPrefix(routeModel, best)
 		routeModel = strings.TrimPrefix(routeModel, "/")
 	}
-	if m, ok := h.Cfg.ModelMap[routeModel]; ok {
+	if m, ok := cfg.ModelMap[routeModel]; ok {
 		routeModel = m
 	}
 	if strings.TrimSpace(routeModel) == "" {
@@ -165,16 +180,47 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	provider, ok := selectProvider(h.Cfg, routeModel)
+	provider, ok := selectProvider(cfg, routeModel)
 	if !ok {
 		writeError(w, http.StatusNotImplemented, "not_configured", "No provider configured")
 		return
 	}
 
-	upstreamURL := strings.TrimRight(provider.URL, "/")
+	// Apply per-model URL override if present. (API type is a provider-level setting.)
+	if mc, ok := provider.ModelConfig(routeModel); ok {
+		if mc.URL != "" {
+			provider.URL = mc.URL
+		}
+		if mc.Authorization != "" {
+			provider.Authorization = mc.Authorization
+		}
+	}
+
+	upstreamURL := strings.TrimRight(strings.TrimSpace(provider.URL), "/")
 	if upstreamURL == "" {
 		writeError(w, http.StatusNotImplemented, "not_configured", "Provider URL is not configured")
 		return
+	}
+	const chatSuffix = "/chat/completions"
+	if !strings.HasSuffix(upstreamURL, chatSuffix) {
+		parts := strings.Split(upstreamURL, "/")
+		last := ""
+		if len(parts) > 0 {
+			last = parts[len(parts)-1]
+		}
+		isVersion := len(last) > 1 && last[0] == 'v'
+		if isVersion {
+			for _, c := range last[1:] {
+				if c < '0' || c > '9' {
+					isVersion = false
+					break
+				}
+			}
+		}
+		if !isVersion {
+			upstreamURL += "/v1"
+		}
+		upstreamURL += chatSuffix
 	}
 
 	// (breaker check deferred until just before the upstream call)
@@ -200,14 +246,14 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	target := upstreamURL + "/chat/completions"
+	target := upstreamURL
 	if r.URL.RawQuery != "" {
 		target += "?" + r.URL.RawQuery
 	}
 
 	reqCtx := r.Context()
 	var cancel context.CancelFunc
-	timeout := h.Cfg.Timeout()
+	timeout := cfg.Timeout()
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
@@ -277,7 +323,7 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	client, perr := proxy.NewClient(provider.Proxy, h.Cfg.Timeout())
+	client, perr := proxy.NewClient(provider.Proxy, cfg.Timeout())
 	if perr != nil {
 		breaker.RecordFailure()
 		probeResolved = true
@@ -440,22 +486,25 @@ func selectProvider(cfg config.Config, model string) (config.ProviderConfig, boo
 	}
 	// Prefer an exact model match over a catch-all wildcard, regardless of
 	// configuration order.
+	isChatLike := func(p config.ProviderConfig) bool {
+		return p.APIType == "" || p.APIType == config.ApiTypeChatCompletions || p.APIType == config.ApiTypeSystemone
+	}
 	for _, p := range providers {
-		if p.APIType != config.ApiTypeChatCompletions {
+		if !isChatLike(p) {
 			continue
 		}
 		for _, m := range p.Models {
-			if m == model {
+			if config.ModelID(m) == model {
 				return p, true
 			}
 		}
 	}
 	for _, p := range providers {
-		if p.APIType != config.ApiTypeChatCompletions {
+		if !isChatLike(p) {
 			continue
 		}
 		for _, m := range p.Models {
-			if m == "*" {
+			if config.ModelID(m) == "*" {
 				return p, true
 			}
 		}

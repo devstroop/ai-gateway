@@ -51,8 +51,8 @@ url = "http://example2.com/v1"
 func TestValidateDuplicateProvider(t *testing.T) {
 	cfg := Default()
 	cfg.Providers = []ProviderConfig{
-		{ID: "a", URL: "http://x/v1", Models: []string{"m"}},
-		{ID: "a", URL: "http://y/v1", Models: []string{"m2"}},
+		{ID: "a", URL: "http://x/v1", Models: []any{"m"}},
+		{ID: "a", URL: "http://y/v1", Models: []any{"m2"}},
 	}
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected duplicate error")

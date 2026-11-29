@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/devstroop/ai-gateway/internal/config"
@@ -17,25 +18,32 @@ import (
 )
 
 type PassthroughHandler struct {
-	Cfg     config.Config
-	Logger  *slog.Logger
-	Client  *http.Client
-	Path    string
-	Allowed []config.ApiType
+	Cfg       config.Config
+	SharedCfg *atomic.Pointer[config.Config]
+	Logger    *slog.Logger
+	Client    *http.Client
+	Path      string
+	Allowed   []config.ApiType
 }
 
-func NewPassthroughHandler(cfg config.Config, logger *slog.Logger, path string, allowed []config.ApiType) *PassthroughHandler {
+func NewPassthroughHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger, path string, allowed []config.ApiType) *PassthroughHandler {
 	if logger == nil {
 		logger = slog.Default()
+	}
+	if sharedCfg == nil {
+		sharedCfg = new(atomic.Pointer[config.Config])
+		c := CloneConfig(cfg)
+		sharedCfg.Store(&c)
 	}
 	// Disable the client-level total timeout; per-request context governs
 	// deadlines so long-running streams are not aborted mid-flight.
 	return &PassthroughHandler{
-		Cfg:     cfg,
-		Logger:  logger,
-		Client:  &http.Client{Timeout: 0},
-		Path:    path,
-		Allowed: allowed,
+		Cfg:       cfg,
+		SharedCfg: sharedCfg,
+		Logger:    logger,
+		Client:    &http.Client{Timeout: 0},
+		Path:      path,
+		Allowed:   allowed,
 	}
 }
 
@@ -46,7 +54,14 @@ func (h *PassthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	readTimeout := h.Cfg.Timeout()
+	cfg := h.Cfg
+	if h.SharedCfg != nil {
+		if p := h.SharedCfg.Load(); p != nil {
+			cfg = *p
+		}
+	}
+
+	readTimeout := cfg.Timeout()
 	if readTimeout <= 0 {
 		readTimeout = 30 * time.Second
 	}
@@ -86,23 +101,40 @@ func (h *PassthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if routeModel == "" {
-		routeModel = h.Cfg.DefaultModel
+		routeModel = cfg.DefaultModel
 	}
-	for _, p := range h.Cfg.ModelPrefixes {
-		routeModel = strings.TrimPrefix(routeModel, p)
+	best := ""
+	for _, p := range cfg.ModelPrefixes {
+		if p == "" {
+			continue
+		}
+		if strings.HasPrefix(routeModel, p) && len(p) > len(best) {
+			best = p
+		}
+	}
+	if best != "" {
+		routeModel = strings.TrimPrefix(routeModel, best)
 		routeModel = strings.TrimPrefix(routeModel, "/")
 	}
 	if routeModel == "" {
-		routeModel = h.Cfg.DefaultModel
+		routeModel = cfg.DefaultModel
 	}
-	if m, ok := h.Cfg.ModelMap[routeModel]; ok {
+	if m, ok := cfg.ModelMap[routeModel]; ok {
 		routeModel = m
 	}
 
-	provider, ok := selectProviderForAPI(h.Cfg, routeModel, h.Allowed)
+	provider, ok := selectProviderForAPI(cfg, routeModel, h.Allowed)
 	if !ok {
 		writeError(w, http.StatusNotImplemented, "not_configured", "No provider configured")
 		return
+	}
+	if mc, ok := provider.ModelConfig(routeModel); ok {
+		if mc.URL != "" {
+			provider.URL = mc.URL
+		}
+		if mc.Authorization != "" {
+			provider.Authorization = mc.Authorization
+		}
 	}
 
 	// Apply routing normalization to the forwarded body so the upstream
@@ -122,13 +154,59 @@ func (h *PassthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	body = newBody
 
-	upstreamURL := strings.TrimRight(provider.URL, "/")
+	upstreamURL := strings.TrimRight(strings.TrimSpace(provider.URL), "/")
 	if upstreamURL == "" {
 		writeError(w, http.StatusNotImplemented, "not_configured", "Provider URL is not configured")
 		return
 	}
-
-	target := upstreamURL + h.Path
+	if h.Path != "" && !strings.HasSuffix(upstreamURL, h.Path) {
+		suffix := h.Path
+		parts := strings.Split(strings.TrimRight(upstreamURL, "/"), "/")
+		last := ""
+		if len(parts) > 0 {
+			last = parts[len(parts)-1]
+		}
+		isVersion := len(last) > 1 && last[0] == 'v'
+		if isVersion {
+			for _, c := range last[1:] {
+				if c < '0' || c > '9' {
+					isVersion = false
+					break
+				}
+			}
+		}
+		// Avoid duplicate version segment: if base already ends in /vN and suffix
+		// starts with the same /vN, strip it from suffix.
+		if isVersion && strings.HasPrefix(suffix, "/"+last) {
+			suffix = strings.TrimPrefix(suffix, "/"+last)
+			if suffix == "" {
+				suffix = "/"
+			}
+		}
+		// Inject /v1 when neither side carries a version.
+		suffixVersioned := strings.HasPrefix(suffix, "/v")
+		if suffixVersioned {
+			rest := suffix[2:]
+			vv := true
+			for _, c := range rest {
+				if c == '/' {
+					break
+				}
+				if c < '0' || c > '9' {
+					vv = false
+					break
+				}
+			}
+			if !vv {
+				suffixVersioned = false
+			}
+		}
+		if !isVersion && !suffixVersioned {
+			suffix = "/v1" + suffix
+		}
+		upstreamURL += suffix
+	}
+	target := upstreamURL
 	if r.URL.RawQuery != "" {
 		target += "?" + r.URL.RawQuery
 	}
@@ -153,7 +231,7 @@ func (h *PassthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	effectiveCancel := cancel
 	if !isStream {
-		timeout := h.Cfg.Timeout()
+		timeout := cfg.Timeout()
 		if timeout <= 0 {
 			timeout = 30 * time.Second
 		}
@@ -200,7 +278,7 @@ func (h *PassthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	client, perr := proxy.NewClient(provider.Proxy, h.Cfg.Timeout())
+	client, perr := proxy.NewClient(provider.Proxy, cfg.Timeout())
 	if perr != nil {
 		breaker.RecordFailure()
 		probeResolved = true
@@ -261,7 +339,7 @@ func (h *PassthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var total int64
 	var activity chan struct{}
 	if isStream {
-		idleDuration := h.Cfg.Timeout()
+		idleDuration := cfg.Timeout()
 		if idleDuration <= 0 {
 			idleDuration = 60 * time.Second
 		}
@@ -348,14 +426,14 @@ func selectProviderForAPI(cfg config.Config, model string, allowed []config.ApiT
 	// Prefer exact model ownership over wildcard/catch-all providers.
 	for _, p := range candidates {
 		for _, m := range p.Models {
-			if m == model {
+			if config.ModelID(m) == model {
 				return p, true
 			}
 		}
 	}
 	for _, p := range candidates {
 		for _, m := range p.Models {
-			if m == "*" {
+			if config.ModelID(m) == "*" {
 				return p, true
 			}
 		}

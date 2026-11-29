@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 
 	"github.com/devstroop/ai-gateway/internal/config"
 	"github.com/devstroop/ai-gateway/internal/proxy"
@@ -14,15 +15,21 @@ import (
 )
 
 type MessagesBridgeHandler struct {
-	Cfg    config.Config
-	Logger *slog.Logger
+	Cfg       config.Config
+	SharedCfg *atomic.Pointer[config.Config]
+	Logger    *slog.Logger
 }
 
-func NewMessagesBridgeHandler(cfg config.Config, logger *slog.Logger) *MessagesBridgeHandler {
+func NewMessagesBridgeHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger) *MessagesBridgeHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &MessagesBridgeHandler{Cfg: cfg, Logger: logger}
+	if sharedCfg == nil {
+		sharedCfg = new(atomic.Pointer[config.Config])
+		c := CloneConfig(cfg)
+		sharedCfg.Store(&c)
+	}
+	return &MessagesBridgeHandler{Cfg: cfg, SharedCfg: sharedCfg, Logger: logger}
 }
 
 type anthropicMessage struct {
@@ -46,6 +53,12 @@ func (h *MessagesBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is supported")
 		return
 	}
+	cfg := h.Cfg
+	if h.SharedCfg != nil {
+		if p := h.SharedCfg.Load(); p != nil {
+			cfg = *p
+		}
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32*1024*1024))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "Failed to read request body")
@@ -66,11 +79,11 @@ func (h *MessagesBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 	}
 
 	if req.Model == "" {
-		req.Model = h.Cfg.DefaultModel
+		req.Model = cfg.DefaultModel
 	}
 
 	// Select a chat-completions provider (bridge path).
-	provider, ok := selectProvider(h.Cfg, req.Model)
+	provider, ok := selectProvider(cfg, req.Model)
 	if !ok {
 		writeError(w, http.StatusNotImplemented, "not_configured", "No chat provider configured")
 		return
@@ -126,7 +139,38 @@ func (h *MessagesBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	upstreamURL := strings.TrimRight(provider.URL, "/") + "/chat/completions"
+	// Apply per-model URL override if present.
+	if mc, ok := provider.ModelConfig(req.Model); ok {
+		if mc.URL != "" {
+			provider.URL = mc.URL
+		}
+		if mc.Authorization != "" {
+			provider.Authorization = mc.Authorization
+		}
+	}
+
+	upstreamURL := strings.TrimRight(strings.TrimSpace(provider.URL), "/")
+	const chatSuffix = "/chat/completions"
+	if !strings.HasSuffix(upstreamURL, chatSuffix) {
+		parts := strings.Split(upstreamURL, "/")
+		last := ""
+		if len(parts) > 0 {
+			last = parts[len(parts)-1]
+		}
+		isVersion := len(last) > 1 && last[0] == 'v'
+		if isVersion {
+			for _, c := range last[1:] {
+				if c < '0' || c > '9' {
+					isVersion = false
+					break
+				}
+			}
+		}
+		if !isVersion {
+			upstreamURL += "/v1"
+		}
+		upstreamURL += chatSuffix
+	}
 	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upstreamURL, bytes.NewReader(openaiBody))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to build request")
@@ -137,7 +181,7 @@ func (h *MessagesBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		httpReq.Header.Set("Authorization", auth)
 	}
 
-	client, err := proxy.NewClient(provider.Proxy, h.Cfg.Timeout())
+	client, err := proxy.NewClient(provider.Proxy, cfg.Timeout())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to build client")
 		return

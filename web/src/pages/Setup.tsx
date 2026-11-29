@@ -1,0 +1,132 @@
+import { useState, useEffect } from 'react'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useNavigate } from 'react-router-dom'
+import { Center } from '@astryxdesign/core/Center'
+import { VStack } from '@astryxdesign/core/VStack'
+import { Text } from '@astryxdesign/core/Text'
+import { Heading } from '@astryxdesign/core/Heading'
+import { TextInput } from '@astryxdesign/core/TextInput'
+import { PasswordInput } from '../components/PasswordInput'
+import { Button } from '@astryxdesign/core/Button'
+import { Card } from '@astryxdesign/core/Card'
+import { Icon } from '@astryxdesign/core/Icon'
+import { Banner } from '@astryxdesign/core/Banner'
+import { CpuChipIcon } from '@heroicons/react/24/outline'
+import { apiFetch } from '../lib/api'
+
+export default function Setup() {
+  const qc = useQueryClient()
+  const navigate = useNavigate()
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [confirm, setConfirm] = useState('')
+  const [error, setError] = useState<string | null>(null)
+
+  const setupStatus = useQuery({
+    queryKey: ['setup-status'],
+    queryFn: () => apiFetch<{ setup_required: boolean }>('/api/admin/setup/status'),
+    retry: 2,
+  })
+
+  const setupMut = useMutation({
+    mutationFn: () =>
+      apiFetch<{ csrf_token: string; username?: string; role?: string }>('/api/admin/setup', {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      }),
+    onSuccess: (data) => {
+      setError(null)
+      qc.clear()
+      qc.setQueryData(['setup-status'], { setup_required: false })
+      if (data?.csrf_token) {
+        qc.setQueryData(['admin-session'], { username: data?.username ?? username, role: data?.role ?? 'admin', csrf_token: data.csrf_token })
+        navigate('/admin', { replace: true })
+      } else {
+        qc.removeQueries({ queryKey: ['admin-session'] })
+        navigate('/login', { replace: true })
+      }
+    },
+    onError: (e: Error) => setError(e.message),
+  })
+
+  useEffect(() => {
+    if (setupStatus.data && !setupStatus.data.setup_required && !setupMut.isSuccess) navigate('/login', { replace: true })
+  }, [setupStatus.data, navigate, setupMut.isSuccess])
+
+  if (setupStatus.isPending) {
+    return (
+      <Center role="main" axis="both" padding={6}>
+        <Text type="body">Loading…</Text>
+      </Center>
+    )
+  }
+
+  const passwordsMatch = password.length > 0 && password === confirm
+
+  return (
+    <Center role="main" axis="both" padding={6}>
+      <VStack gap={4} style={{ width: '100%', maxWidth: 420 }}>
+        <VStack gap={2} hAlign="center">
+          <Icon icon={CpuChipIcon} size="lg" />
+          <Text type="body" weight="bold" size="lg">
+            AI Gateway
+          </Text>
+          <Text type="body" color="secondary" size="sm">
+            First-run setup
+          </Text>
+        </VStack>
+
+        <Card padding={8} width="100%">
+          <VStack gap={4} hAlign="stretch">
+            <VStack gap={1} hAlign="center">
+              <Heading level={2} accessibilityLevel={1}>
+                Create admin account
+              </Heading>
+              <Text type="body" color="secondary" size="sm">
+                This account will manage the gateway
+              </Text>
+            </VStack>
+
+            {error && <Banner status="error" title={error} container="card" />}
+
+            <TextInput
+              label="Username"
+              value={username}
+              onChange={setUsername}
+              placeholder="your username"
+              onEnter={() => { if (username && password && passwordsMatch && !setupMut.isPending) setupMut.mutate() }}
+              size="lg"
+            />
+
+            <PasswordInput
+              label="Password"
+              value={password}
+              onChange={setPassword}
+              placeholder="Choose a strong password"
+              onEnter={() => { if (username && password && passwordsMatch && !setupMut.isPending) setupMut.mutate() }}
+              size="lg"
+            />
+
+            <PasswordInput
+              label="Confirm password"
+              value={confirm}
+              onChange={setConfirm}
+              placeholder="Repeat password"
+              onEnter={() => { if (username && password && passwordsMatch && !setupMut.isPending) setupMut.mutate() }}
+              size="lg"
+            />
+
+            <Button
+              label="Create admin"
+              variant="primary"
+              size="lg"
+              isLoading={setupMut.isPending}
+              isDisabled={!username || !password || !passwordsMatch || setupMut.isPending}
+              onClick={() => setupMut.mutate()}
+            />
+          </VStack>
+        </Card>
+      </VStack>
+    </Center>
+  )
+}

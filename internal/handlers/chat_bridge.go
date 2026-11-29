@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/devstroop/ai-gateway/internal/config"
@@ -15,21 +16,33 @@ import (
 )
 
 type ChatBridgeHandler struct {
-	Cfg    config.Config
-	Logger *slog.Logger
+	Cfg       config.Config
+	SharedCfg *atomic.Pointer[config.Config]
+	Logger    *slog.Logger
 }
 
-func NewChatBridgeHandler(cfg config.Config, logger *slog.Logger) *ChatBridgeHandler {
+func NewChatBridgeHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger) *ChatBridgeHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &ChatBridgeHandler{Cfg: cfg, Logger: logger}
+	if sharedCfg == nil {
+		sharedCfg = new(atomic.Pointer[config.Config])
+		c := CloneConfig(cfg)
+		sharedCfg.Store(&c)
+	}
+	return &ChatBridgeHandler{Cfg: cfg, SharedCfg: sharedCfg, Logger: logger}
 }
 
 func (h *ChatBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is supported")
 		return
+	}
+	cfg := h.Cfg
+	if h.SharedCfg != nil {
+		if p := h.SharedCfg.Load(); p != nil {
+			cfg = *p
+		}
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32*1024*1024))
 	if err != nil {
@@ -47,17 +60,25 @@ func (h *ChatBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	model, _ := oaiReq["model"].(string)
 	if model == "" {
-		model = h.Cfg.DefaultModel
+		model = cfg.DefaultModel
 	}
 	if stream, _ := oaiReq["stream"].(bool); stream {
 		writeError(w, http.StatusNotImplemented, "streaming_not_supported", "Streaming is not supported for bridged providers")
 		return
 	}
 
-	provider, ok := selectProviderForMessages(h.Cfg, model)
+	provider, ok := selectProviderForMessages(cfg, model)
 	if !ok {
 		writeError(w, http.StatusNotImplemented, "not_configured", "No messages provider configured")
 		return
+	}
+	if mc, ok := provider.ModelConfig(model); ok {
+		if mc.URL != "" {
+			provider.URL = mc.URL
+		}
+		if mc.Authorization != "" {
+			provider.Authorization = mc.Authorization
+		}
 	}
 
 	// Convert OpenAI chat request to Anthropic messages request.
@@ -162,7 +183,29 @@ func (h *ChatBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	upstreamURL := strings.TrimRight(provider.URL, "/") + "/v1/messages"
+	upstreamURL := strings.TrimRight(strings.TrimSpace(provider.URL), "/")
+	// Reuse an existing /vN version segment instead of duplicating it.
+	segs := strings.Split(upstreamURL, "/")
+	last := ""
+	if len(segs) > 0 {
+		last = segs[len(segs)-1]
+	}
+	isVersion := len(last) > 1 && last[0] == 'v'
+	if isVersion {
+		for _, c := range last[1:] {
+			if c < '0' || c > '9' {
+				isVersion = false
+				break
+			}
+		}
+	}
+	if !strings.HasSuffix(upstreamURL, "/v1/messages") && !strings.HasSuffix(upstreamURL, "/messages") {
+		if isVersion {
+			upstreamURL += "/messages"
+		} else {
+			upstreamURL += "/v1/messages"
+		}
+	}
 	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upstreamURL, bytes.NewReader(reqBody))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to build request")
@@ -178,7 +221,7 @@ func (h *ChatBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			httpReq.Header.Set("x-api-key", auth)
 		}
 	}
-	client, err := proxy.NewClient(provider.Proxy, h.Cfg.Timeout())
+	client, err := proxy.NewClient(provider.Proxy, cfg.Timeout())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to build client")
 		return
@@ -272,7 +315,7 @@ func selectProviderForMessages(cfg config.Config, model string) (config.Provider
 			continue
 		}
 		for _, m := range p.Models {
-			if m == model {
+			if config.ModelID(m) == model {
 				return p, true
 			}
 		}
@@ -283,7 +326,7 @@ func selectProviderForMessages(cfg config.Config, model string) (config.Provider
 			continue
 		}
 		for _, m := range p.Models {
-			if m == "*" {
+			if config.ModelID(m) == "*" {
 				return p, true
 			}
 		}
