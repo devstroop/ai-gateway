@@ -24,7 +24,20 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T |
   })
   if (!res.ok) {
     const text = await res.text()
-    throw new Error(text || `${res.status} ${res.statusText}`)
+    let message = text || `${res.status} ${res.statusText}`
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.error === 'string' && parsed.error !== '') message = parsed.error
+        else if (typeof parsed.detail === 'string' && parsed.detail !== '') message = parsed.detail
+        else message = parsed.error?.message || parsed.message || message
+      }
+    } catch {
+      // keep raw text
+    }
+    const err = new Error(message) as Error & { status?: number }
+    err.status = res.status
+    throw err
   }
   const text = await res.text()
   if (!text) return undefined
