@@ -50,6 +50,12 @@ func upstreamTransport(p config.ProviderConfig) *http.Transport {
 		base = &http.Transport{}
 	}
 	proxyRaw := strings.TrimSpace(p.Proxy)
+	proxyHost := ""
+	if proxyRaw != "" {
+		if pu, err := url.Parse(proxyRaw); err == nil {
+			proxyHost = strings.ToLower(pu.Hostname())
+		}
+	}
 	base.DialTLSContext = nil
 	base.DialTLS = nil
 	base.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -58,6 +64,7 @@ func upstreamTransport(p config.ProviderConfig) *http.Transport {
 			host = addr
 			port = ""
 		}
+		host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
 		if port == "" {
 			port = "80"
 		}
@@ -81,9 +88,45 @@ func upstreamTransport(p config.ProviderConfig) *http.Transport {
 				}
 			}
 		}
-		for _, ip := range ips {
-			if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
-				return nil, fmt.Errorf("dial to private address blocked")
+		skipSSRF := false
+		if proxyHost != "" && strings.EqualFold(host, proxyHost) && len(ips) > 0 {
+			ctx2, cancel2 := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel2()
+			resolver := &net.Resolver{PreferGo: true}
+			proxyResolved := []net.IP{}
+			if ip := net.ParseIP(proxyHost); ip != nil {
+				proxyResolved = append(proxyResolved, ip)
+			} else {
+				if resolved, err := resolver.LookupIP(ctx2, "ip", proxyHost); err == nil {
+					proxyResolved = resolved
+				}
+			}
+			normalizeIP := func(ip net.IP) string {
+				if v4 := ip.To4(); v4 != nil {
+					return v4.String()
+				}
+				return ip.String()
+			}
+			proxySet := map[string]bool{}
+			for _, ip := range proxyResolved {
+				proxySet[normalizeIP(ip)] = true
+			}
+			if len(proxySet) > 0 {
+				allKnown := true
+				for _, ip := range ips {
+					if !proxySet[normalizeIP(ip)] {
+						allKnown = false
+						break
+					}
+				}
+				skipSSRF = allKnown
+			}
+		}
+		if !skipSSRF {
+			for _, ip := range ips {
+				if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+					return nil, fmt.Errorf("dial to private address blocked")
+				}
 			}
 		}
 		dialer := &net.Dialer{Timeout: 5 * time.Second}
