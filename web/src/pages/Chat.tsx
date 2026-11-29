@@ -9,6 +9,8 @@ import { Heading } from '@astryxdesign/core/Heading'
 import { TextArea } from '@astryxdesign/core/TextArea'
 import { Badge } from '@astryxdesign/core/Badge'
 import { HStack } from '@astryxdesign/core/HStack'
+import { Text } from '@astryxdesign/core/Text'
+import { Selector } from '@astryxdesign/core/Selector'
 import { VStack } from '@astryxdesign/core/VStack'
 import { apiFetch } from '../lib/api'
 
@@ -320,73 +322,54 @@ export default function Chat() {
   }
 
   return (
-    <HStack gap={0} style={{ minHeight: '60vh' }}>
-      {/* Thread list */}
-      <VStack gap={2} style={{ width: 220, borderRight: '1px solid var(--color-border, #e5e4e7)', paddingRight: '1rem' }}>
-        <HStack justify="between" align="center">
-          <Heading level={3}>Chats</Heading>
-          <Button label="+" variant="ghost" onClick={createNew} />
-        </HStack>
-        <input
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search…"
-          style={{ padding: '0.4rem 0.6rem', width: '100%', boxSizing: 'border-box' }}
-        />
-        <HStack gap={1}>
-          <Button label="Export" variant="ghost" onClick={exportThreads} />
-          <label style={{ cursor: 'pointer' }}>
-            <span style={{ fontSize: 12, opacity: 0.7 }}>Import</span>
-            <input type="file" accept="application/json" onChange={importThreads} style={{ display: 'none' }} />
-          </label>
-        </HStack>
-        <VStack gap={1} style={{ maxHeight: 400, overflow: 'auto' }}>
-          {filteredThreads.map((t) => (
-            <HStack key={t.id} gap={1} align="center">
-              <Button
-                label={t.title}
-                variant={t.id === currentId ? 'primary' : 'ghost'}
-                onClick={() => setCurrentId(t.id)}
-                style={{ flex: 1, textAlign: 'left' }}
-              />
-              <Button label="✎" variant="ghost" onClick={() => renameThread(t.id)} />
-              <Button label="×" variant="ghost" onClick={() => removeThread(t.id)} />
-            </HStack>
-          ))}
-        </VStack>
-      </VStack>
-
-      {/* Main chat */}
-      <VStack gap={4} style={{ flex: 1, paddingLeft: '1rem' }}>
-        <HStack justify="between" align="center">
+    <VStack gap={4}>
+      {/* Title row */}
+      <HStack justify="between" align="center" wrap="wrap">
+        <HStack gap={2} align="center">
           <Heading level={1}>Chat playground</Heading>
           <Badge label={streaming ? 'streaming…' : 'idle'} variant={streaming ? 'info' : 'neutral'} />
         </HStack>
-
-        <HStack gap={3} align="center">
-          <label htmlFor="model-select">Model</label>
-          <select
-            id="model-select"
-            value={selectedModel}
-            onChange={(e) => setModel(e.target.value)}
-            style={{ padding: '0.5rem', minWidth: 240 }}
-          >
-            {models.length === 0 && <option value="">(no models)</option>}
-            {models.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.id}
-              </option>
-            ))}
-          </select>
+        <HStack gap={2} align="center" wrap="wrap">
+          <Selector
+            label="Thread"
+            value={currentId}
+            onChange={(v) => { if (v) setCurrentId(v) }}
+            options={filteredThreads.map((t) => ({ value: t.id, label: t.title }))}
+            width={200}
+          />
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search…"
+            style={{ padding: '0.4rem 0.6rem', width: 140, boxSizing: 'border-box' }}
+          />
+          <Button label="New chat" onClick={createNew} />
+          <Button label="Export" variant="ghost" onClick={exportThreads} />
+          <Text as="label" style={{ cursor: 'pointer' }}>
+            <Text type="supporting" color="secondary">Import</Text>
+            <input type="file" accept="application/json" onChange={importThreads} style={{ display: 'none' }} />
+          </Text>
+          <Button label="Rename" variant="ghost" onClick={() => renameThread(currentId)} isDisabled={!currentId || !threads.some((t) => t.id === currentId)} />
+          <Button label="Delete" variant="ghost" onClick={() => removeThread(currentId)} isDisabled={!currentId || !threads.some((t) => t.id === currentId)} />
         </HStack>
+      </HStack>
+
+        <Selector
+          label="Model"
+          value={selectedModel}
+          onChange={(v) => { if (v) setModel(v) }}
+          options={models.length === 0 ? [{ value: '', label: '(no models)' }] : models.map((m) => ({ value: m.id, label: m.id }))}
+          width={280}
+        />
 
         <Card>
           <VStack gap={3} style={{ minHeight: 320, maxHeight: 480, overflow: 'auto' }}>
-            {messages.length === 0 && <p>Start a conversation…</p>}
+            {messages.length === 0 && <Text type="body" color="secondary">Start a conversation…</Text>}
             {messages.map((m, i) => (
               <VStack key={i} gap={1} style={{ alignItems: m.role === 'user' ? 'flex-end' : 'flex-start' }}>
                 <Badge label={m.role} variant={m.role === 'user' ? 'info' : 'neutral'} />
-                <div
+                <VStack
+                  gap={1}
                   style={{
                     maxWidth: '80%',
                     padding: '0.75rem 1rem',
@@ -399,21 +382,21 @@ export default function Chat() {
                     m.role === 'assistant' ? (
                       <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
                     ) : (
-                      <span style={{ whiteSpace: 'pre-wrap' }}>{m.content}</span>
+                      <Text type="body" as="span" style={{ whiteSpace: 'pre-wrap' }}>{m.content}</Text>
                     )
                   ) : (
                     streaming && m.role === 'assistant' ? '…' : ''
                   )}
-                </div>
+                </VStack>
               </VStack>
             ))}
           </VStack>
         </Card>
 
-        {error && <p style={{ color: 'red' }}>{error}</p>}
+        {error && <Text type="body" color="accent">{error}</Text>}
 
         <HStack gap={3} align="end">
-          <div style={{ flex: 1 }}>
+          <VStack style={{ flex: 1 }}>
             <TextArea
               label="Message"
               value={input}
@@ -423,15 +406,14 @@ export default function Chat() {
                 if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send()
               }}
             />
-          </div>
+          </VStack>
           {streaming ? (
             <Button label="Stop" variant="secondary" onClick={() => abortRef.current?.abort()} />
           ) : (
             <Button label="Send" onClick={send} isDisabled={!input.trim()} />
           )}
         </HStack>
-        <p style={{ fontSize: 12, opacity: 0.6 }}>Tip: Ctrl/Cmd+Enter to send.</p>
+        <Text type="supporting" color="secondary">Tip: Ctrl/Cmd+Enter to send.</Text>
       </VStack>
-    </HStack>
   )
 }
