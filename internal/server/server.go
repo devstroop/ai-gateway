@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/devstroop/ai-gateway/internal/admin"
@@ -20,10 +21,11 @@ import (
 )
 
 type Server struct {
-	cfg    config.Config
-	logger *slog.Logger
-	db     *storage.DB
-	http   *http.Server
+	cfg       config.Config
+	sharedCfg *atomic.Pointer[config.Config]
+	logger    *slog.Logger
+	db        *storage.DB
+	http      *http.Server
 }
 
 func New(cfg config.Config, logger *slog.Logger) *Server {
@@ -33,42 +35,52 @@ func New(cfg config.Config, logger *slog.Logger) *Server {
 
 	hasChatProvider := false
 	for _, p := range cfg.EffectiveProviders() {
-		if p.APIType == "" || p.APIType == config.ApiTypeChatCompletions {
+		if p.APIType == "" || p.APIType == config.ApiTypeChatCompletions || p.APIType == config.ApiTypeSystemone {
 			hasChatProvider = true
 			break
 		}
 	}
+	sharedCfg := new(atomic.Pointer[config.Config])
+	c := handlers.CloneConfig(cfg)
+	sharedCfg.Store(&c)
 	var chatHandler http.Handler
 	if hasChatProvider {
-		chatHandler = handlers.NewChatHandler(cfg, logger)
+		chatHandler = handlers.NewChatHandler(cfg, sharedCfg, logger)
 	} else {
-		chatHandler = handlers.NewChatBridgeHandler(cfg, logger)
+		chatHandler = handlers.NewChatBridgeHandler(cfg, sharedCfg, logger)
 	}
 	mux.HandleFunc("/v1/chat/completions", chatHandler.ServeHTTP)
-
-	modelsHandler := handlers.NewModelsHandler(cfg, logger)
-	mux.HandleFunc("/v1/models", modelsHandler.ServeHTTP)
-
-	embeddingsHandler := handlers.NewEmbeddingsHandler(cfg, logger)
-	mux.HandleFunc("/v1/embeddings", embeddingsHandler.ServeHTTP)
-	mux.HandleFunc("/v1/auth/whoami", handlers.Whoami)
-
-	adminStore := admin.NewStore()
 
 	dbPath := os.Getenv("GATEWAY_DB_PATH")
 	if dbPath == "" {
 		dbPath = "gateway.db"
 	}
 	db, err := storage.Open(dbPath)
+	if err != nil || db == nil {
+		logger.Error("storage open failed", "error", err)
+		if db != nil {
+			_ = db.Close()
+		}
+		os.Exit(1)
+	}
 	var runtimeSettings *storage.RuntimeSettings
-	if err != nil {
-		logger.Warn("storage open failed", "error", err)
-	} else {
+	if err == nil && db != nil {
 		runtimeSettings = storage.NewRuntimeSettings(db)
 	}
-	adminHandlers := handlers.NewAdminHandlers(adminStore, runtimeSettings)
+	var adminStore *admin.Store
+	if err == nil && db != nil {
+		adminStore = admin.NewStore(db)
+	}
+	adminHandlers := handlers.NewAdminHandlers(adminStore, runtimeSettings, cfg, sharedCfg)
 
-	s := &Server{cfg: cfg, logger: logger, db: db}
+	modelsHandler := handlers.NewModelsHandler(cfg, sharedCfg, adminStore, logger)
+	mux.HandleFunc("/v1/models", modelsHandler.ServeHTTP)
+
+	embeddingsHandler := handlers.NewEmbeddingsHandler(cfg, sharedCfg, logger)
+	mux.HandleFunc("/v1/embeddings", embeddingsHandler.ServeHTTP)
+	mux.HandleFunc("/v1/auth/whoami", handlers.Whoami)
+
+	s := &Server{cfg: cfg, sharedCfg: sharedCfg, logger: logger, db: db}
 
 	mux.HandleFunc("/api/admin/setup/status", adminHandlers.SetupStatus)
 	mux.HandleFunc("/api/admin/setup", adminHandlers.Setup)
@@ -83,6 +95,142 @@ func New(cfg config.Config, logger *slog.Logger) *Server {
 			adminHandlers.PutRuntime(w, r)
 		case http.MethodDelete:
 			adminHandlers.DeleteRuntime(w, r)
+		default:
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+
+	mux.HandleFunc("/api/admin/providers", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			if !adminHandlers.RequireAdmin(w, r) {
+				return
+			}
+			adminHandlers.ListProviders(w, r)
+		case http.MethodPost:
+			if !adminHandlers.RequireAdmin(w, r) {
+				return
+			}
+			adminHandlers.CreateProvider(w, r)
+		case http.MethodPut:
+			if !adminHandlers.RequireAdmin(w, r) {
+				return
+			}
+			adminHandlers.UpdateProvider(w, r)
+		case http.MethodDelete:
+			if !adminHandlers.RequireAdmin(w, r) {
+				return
+			}
+			adminHandlers.DeleteProvider(w, r)
+		default:
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+
+	mux.HandleFunc("/api/admin/providers/fetch-models", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !adminHandlers.RequireAdmin(w, r) {
+			return
+		}
+		adminHandlers.FetchProviderModels(w, r)
+	})
+	mux.HandleFunc("/api/admin/sessions", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			if !adminHandlers.RequireAdmin(w, r) {
+				return
+			}
+			adminHandlers.ListSessions(w, r)
+			return
+		}
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	})
+
+	mux.HandleFunc("/api/admin/config", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			if !adminHandlers.RequireAdmin(w, r) {
+				return
+			}
+			adminHandlers.GetConfig(w, r)
+			return
+		}
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	})
+
+	mux.HandleFunc("/api/admin/logs", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			if !adminHandlers.RequireAdmin(w, r) {
+				return
+			}
+			adminHandlers.ListLogs(w, r)
+			return
+		}
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	})
+
+	mux.HandleFunc("/api/admin/usage", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			if !adminHandlers.RequireAdmin(w, r) {
+				return
+			}
+			adminHandlers.GetUsage(w, r)
+			return
+		}
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	})
+
+	mux.HandleFunc("/api/admin/audit", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			if !adminHandlers.RequireAdmin(w, r) {
+				return
+			}
+			adminHandlers.ListAudit(w, r)
+			return
+		}
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	})
+
+	mux.HandleFunc("/api/admin/models", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			if !adminHandlers.RequireAdmin(w, r) {
+				return
+			}
+			adminHandlers.ListModels(w, r)
+		case http.MethodPost:
+			if !adminHandlers.RequireAdmin(w, r) {
+				return
+			}
+			adminHandlers.CreateModel(w, r)
+		case http.MethodDelete:
+			if !adminHandlers.RequireAdmin(w, r) {
+				return
+			}
+			adminHandlers.DeleteModel(w, r)
+		default:
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+
+	mux.HandleFunc("/api/admin/api-keys", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			if !adminHandlers.RequireAdmin(w, r) {
+				return
+			}
+			adminHandlers.ListApiKeys(w, r)
+		case http.MethodPost:
+			if !adminHandlers.RequireAdmin(w, r) {
+				return
+			}
+			adminHandlers.CreateApiKey(w, r)
+		case http.MethodDelete:
+			if !adminHandlers.RequireAdmin(w, r) {
+				return
+			}
+			adminHandlers.DeleteApiKey(w, r)
 		default:
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		}
@@ -117,9 +265,9 @@ func New(cfg config.Config, logger *slog.Logger) *Server {
 	}
 	var messagesHandler http.Handler
 	if hasMessagesProvider {
-		messagesHandler = handlers.NewPassthroughHandler(cfg, logger, "/messages", []config.ApiType{config.ApiTypeMessages})
+		messagesHandler = handlers.NewPassthroughHandler(cfg, sharedCfg, logger, "/messages", []config.ApiType{config.ApiTypeMessages})
 	} else {
-		messagesHandler = handlers.NewMessagesBridgeHandler(cfg, logger)
+		messagesHandler = handlers.NewMessagesBridgeHandler(cfg, sharedCfg, logger)
 	}
 	mux.HandleFunc("/v1/messages", messagesHandler.ServeHTTP)
 
@@ -132,9 +280,9 @@ func New(cfg config.Config, logger *slog.Logger) *Server {
 	}
 	var responsesHandler http.Handler
 	if hasResponsesProvider {
-		responsesHandler = handlers.NewPassthroughHandler(cfg, logger, "/responses", []config.ApiType{config.ApiTypeResponses})
+		responsesHandler = handlers.NewPassthroughHandler(cfg, sharedCfg, logger, "/responses", []config.ApiType{config.ApiTypeResponses})
 	} else {
-		responsesHandler = handlers.NewResponsesBridgeHandler(cfg, logger)
+		responsesHandler = handlers.NewResponsesBridgeHandler(cfg, sharedCfg, logger)
 	}
 	mux.HandleFunc("/v1/responses", responsesHandler.ServeHTTP)
 
@@ -146,7 +294,8 @@ func New(cfg config.Config, logger *slog.Logger) *Server {
 	// Recover is outermost to catch panics from RequestID; Logging folds its own
 	// recovery for the inner chain. RequestID must wrap Logging so the request
 	// context carries the id. Do not reorder.
-	handler := auth.Middleware(cfg)(mux)
+	handler := auth.Middleware(sharedCfg, cfg, adminStore)(mux)
+	handler = middleware.RecordRequests(adminStore)(handler)
 	handler = middleware.Logging(logger)(handler)
 	handler = middleware.RequestID(handler)
 	handler = middleware.Recover(logger)(handler)
@@ -163,6 +312,13 @@ func New(cfg config.Config, logger *slog.Logger) *Server {
 }
 
 func (s *Server) ListenAndServe(ctx context.Context) error {
+	cfg := s.cfg
+	if s.sharedCfg != nil {
+		if p := s.sharedCfg.Load(); p != nil {
+			cfg = *p
+		}
+	}
+	s.http.Addr = net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port))
 	errCh := make(chan error, 1)
 	go func() {
 		s.logger.Info("server starting", "addr", s.http.Addr)
