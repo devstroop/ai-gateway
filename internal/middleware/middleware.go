@@ -13,6 +13,8 @@ import (
 	"runtime/debug"
 	"sync/atomic"
 	"time"
+
+	"github.com/devstroop/ai-gateway/internal/admin"
 )
 
 type ctxKey string
@@ -192,4 +194,47 @@ func (s *statusWriter) ReadFrom(r io.Reader) (int64, error) {
 // Unwrap allows http.ResponseController to reach the underlying writer.
 func (s *statusWriter) Unwrap() http.ResponseWriter {
 	return s.ResponseWriter
+}
+
+func (s *statusWriter) Push(target string, opts *http.PushOptions) error {
+	if p, ok := s.ResponseWriter.(http.Pusher); ok {
+		return p.Push(target, opts)
+	}
+	return http.ErrNotSupported
+}
+
+// RecordRequests records request logs and basic usage counters into the admin store.
+func RecordRequests(store *admin.Store) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
+			sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+			defer func() {
+				if rec := recover(); rec != nil {
+					func() {
+						defer func() {
+							if rec := recover(); rec != nil {
+								slog.Default().Error("record request failed", "error", rec)
+							}
+						}()
+						if store != nil {
+							store.RecordRequest(r.Method, r.URL.Path, http.StatusInternalServerError, time.Since(start).Milliseconds())
+						}
+					}()
+					panic(rec)
+				}
+				func() {
+					defer func() {
+						if rec := recover(); rec != nil {
+							slog.Default().Error("record request failed", "error", rec)
+						}
+					}()
+					if store != nil {
+						store.RecordRequest(r.Method, r.URL.Path, sw.status, time.Since(start).Milliseconds())
+					}
+				}()
+			}()
+			next.ServeHTTP(sw, r)
+		})
+	}
 }
