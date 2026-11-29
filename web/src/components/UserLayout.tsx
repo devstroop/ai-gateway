@@ -25,6 +25,8 @@ export default function UserLayout() {
   const qc = useQueryClient()
   const showToast = useToast()
   const session = useQuery({ queryKey: ['admin-session'], queryFn: fetchAdminSession, retry: false })
+
+
   const health = useQuery({ queryKey: ['health'], queryFn: () => apiFetch<{ status?: string }>('/health') })
   const toggleTheme = () => setMode(mode === 'light' ? 'dark' : mode === 'dark' ? 'system' : 'light')
   const username = session.data?.username ?? 'User'
