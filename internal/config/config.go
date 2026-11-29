@@ -1,9 +1,11 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -28,13 +30,266 @@ const (
 )
 
 type ProviderConfig struct {
-	ID            string   `toml:"id"`
-	Vendor        string   `toml:"vendor"`
-	APIType       ApiType  `toml:"api_type"`
-	Models        []string `toml:"models"`
-	URL           string   `toml:"url"`
-	Authorization string   `toml:"authorization"`
-	Proxy         string   `toml:"proxy"`
+	ID            string  `toml:"id" json:"id"`
+	Name          string  `toml:"name" json:"name"`
+	Vendor        string  `toml:"vendor" json:"vendor"`
+	APIType       ApiType `toml:"api_type" json:"api_type"`
+	Models        []any   `toml:"models" json:"models"`
+	URL           string  `toml:"url" json:"url"`
+	Authorization string  `toml:"authorization" json:"authorization"`
+	Proxy         string  `toml:"proxy" json:"proxy"`
+}
+
+// ModelConfig describes a single model entry for a provider. It may be
+// represented in configuration as a plain string (id only) or as an object
+// carrying overrides such as name, api_type and url.
+type ModelConfig struct {
+	ID            string  `toml:"id" json:"id"`
+	Name          string  `toml:"name" json:"name,omitempty"`
+	APIType       ApiType `toml:"api_type" json:"api_type,omitempty"`
+	URL           string  `toml:"url" json:"url,omitempty"`
+	Authorization string  `toml:"authorization" json:"authorization,omitempty"`
+}
+
+// ModelConfigFor returns the ModelConfig for a given model id within a provider.
+func (p ProviderConfig) ModelConfig(model string) (ModelConfig, bool) {
+	for _, m := range p.Models {
+		mc := ToModelConfig(m)
+		if ModelID(mc) == ModelID(model) || mc.ID == model {
+			return mc, true
+		}
+	}
+	return ModelConfig{}, false
+}
+
+// toString normalizes a value to a trimmed string when possible.
+func toString(v any) string {
+	if v == nil {
+		return ""
+	}
+	switch val := v.(type) {
+	case string:
+		return strings.TrimSpace(val)
+	case fmt.Stringer:
+		return strings.TrimSpace(val.String())
+	default:
+		s := fmt.Sprintf("%v", val)
+		return strings.TrimSpace(s)
+	}
+}
+
+// ModelID extracts the model id from a raw model entry (string or object).
+func ModelID(m any) string {
+	switch v := m.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case ModelConfig:
+		return strings.TrimSpace(v.ID)
+	case *ModelConfig:
+		if v == nil {
+			return ""
+		}
+		return strings.TrimSpace(v.ID)
+	case map[string]any:
+		if id, ok := v["id"]; ok {
+			return toString(id)
+		}
+	case map[string]string:
+		if id, ok := v["id"]; ok {
+			return strings.TrimSpace(id)
+		}
+	}
+	return ""
+}
+
+// ToModelConfig normalizes a raw model entry into a ModelConfig.
+func ToModelConfig(m any) ModelConfig {
+	switch v := m.(type) {
+	case string:
+		return ModelConfig{ID: strings.TrimSpace(v)}
+	case ModelConfig:
+		v.ID = strings.TrimSpace(v.ID)
+		v.Name = strings.TrimSpace(v.Name)
+		v.APIType = ApiType(strings.TrimSpace(string(v.APIType)))
+		v.URL = strings.TrimSpace(v.URL)
+		v.Authorization = strings.TrimSpace(v.Authorization)
+		return v
+	case *ModelConfig:
+		if v == nil {
+			return ModelConfig{}
+		}
+		cp := *v
+		cp.ID = strings.TrimSpace(cp.ID)
+		cp.Name = strings.TrimSpace(cp.Name)
+		cp.APIType = ApiType(strings.TrimSpace(string(cp.APIType)))
+		cp.URL = strings.TrimSpace(cp.URL)
+		cp.Authorization = strings.TrimSpace(cp.Authorization)
+		return cp
+	case map[string]any:
+		mc := ModelConfig{}
+		if id, ok := v["id"]; ok {
+			mc.ID = toString(id)
+		}
+		if name, ok := v["name"]; ok {
+			mc.Name = toString(name)
+		}
+		if at, ok := v["api_type"]; ok {
+			mc.APIType = ApiType(toString(at))
+		}
+		if u, ok := v["url"]; ok {
+			mc.URL = toString(u)
+		}
+		if a, ok := v["authorization"]; ok {
+			mc.Authorization = toString(a)
+		}
+		return mc
+	case map[string]string:
+		mc := ModelConfig{}
+		if id, ok := v["id"]; ok {
+			mc.ID = strings.TrimSpace(id)
+		}
+		if name, ok := v["name"]; ok {
+			mc.Name = strings.TrimSpace(name)
+		}
+		if at, ok := v["api_type"]; ok {
+			mc.APIType = ApiType(strings.TrimSpace(at))
+		}
+		if u, ok := v["url"]; ok {
+			mc.URL = strings.TrimSpace(u)
+		}
+		if a, ok := v["authorization"]; ok {
+			mc.Authorization = strings.TrimSpace(a)
+		}
+		return mc
+	}
+	return ModelConfig{}
+}
+
+// MarshalJSON ensures provider secrets (authorization) are never serialized,
+// even if the field's json tag is bypassed or the struct is encoded via maps.
+// MarshalJSON ensures model-level secrets (authorization) are never serialized.
+func (m ModelConfig) MarshalJSON() ([]byte, error) {
+	out := map[string]any{
+		"id":                m.ID,
+		"has_authorization": m.Authorization != "",
+	}
+	if m.Name != "" {
+		out["name"] = m.Name
+	}
+	if m.APIType != "" {
+		out["api_type"] = m.APIType
+	}
+	if m.URL != "" {
+		out["url"] = RedactURL(m.URL)
+	}
+	return json.Marshal(out)
+}
+
+// MarshalJSON ensures provider secrets (authorization) are never serialized,
+// even if the field's json tag is bypassed or the struct is encoded via maps.
+func (p ProviderConfig) MarshalJSON() ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"id":                p.ID,
+		"name":              p.Name,
+		"vendor":            p.Vendor,
+		"api_type":          p.APIType,
+		"models":            redactModels(p.Models),
+		"url":               redactURL(p.URL),
+		"proxy":             redactURL(p.Proxy),
+		"has_authorization": p.Authorization != "",
+	})
+}
+
+func RedactModels(models []any) []any { return redactModels(models) }
+
+func redactModels(models []any) []any {
+	if models == nil {
+		return []any{}
+	}
+	out := make([]any, 0, len(models))
+	for _, m := range models {
+		switch v := m.(type) {
+		case string:
+			if strings.TrimSpace(v) == "" {
+				continue
+			}
+			out = append(out, v)
+		case ModelConfig:
+			if strings.TrimSpace(v.ID) == "" {
+				continue
+			}
+			v.URL = redactURL(v.URL)
+			if v.Authorization != "" {
+				v.Authorization = "[redacted]"
+			}
+			out = append(out, v)
+		case *ModelConfig:
+			if v == nil || strings.TrimSpace(v.ID) == "" {
+				continue
+			}
+			cp := *v
+			cp.URL = redactURL(cp.URL)
+			if cp.Authorization != "" {
+				cp.Authorization = "[redacted]"
+			}
+			out = append(out, cp)
+		case map[string]any, map[string]string:
+			mc := ToModelConfig(m)
+			if mc.ID == "" {
+				continue
+			}
+			mc.URL = redactURL(mc.URL)
+			if mc.Authorization != "" {
+				mc.Authorization = "[redacted]"
+			}
+			out = append(out, mc)
+		default:
+			mc := ToModelConfig(m)
+			if mc.ID == "" {
+				// Try a JSON round-trip for non-standard representations
+				// (e.g. structs) so their url/authorization fields are redacted.
+				if b, err := json.Marshal(m); err == nil {
+					var mm map[string]any
+					if json.Unmarshal(b, &mm) == nil {
+						mc = ToModelConfig(mm)
+					}
+				}
+			}
+			if mc.ID != "" {
+				mc.URL = redactURL(mc.URL)
+				if mc.Authorization != "" {
+					mc.Authorization = "[redacted]"
+				}
+				out = append(out, mc)
+			}
+			// Fail closed: omit entries that cannot be normalized/redacted.
+		}
+	}
+	return out
+}
+
+func RedactURL(raw string) string { return redactURL(raw) }
+
+func redactURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "[invalid url]"
+	}
+	u.User = nil
+	u.Fragment = ""
+	q := u.Query()
+	for key := range q {
+		lk := strings.ToLower(key)
+		if strings.Contains(lk, "key") || strings.Contains(lk, "token") || strings.Contains(lk, "secret") || strings.Contains(lk, "password") || strings.Contains(lk, "auth") || strings.Contains(lk, "credential") || strings.Contains(lk, "jwt") || strings.Contains(lk, "access_token") || strings.Contains(lk, "accesskey") {
+			q.Set(key, "[redacted]")
+		}
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 type KeyConfig struct {
@@ -79,11 +334,23 @@ func (c Config) EffectiveProviders() []ProviderConfig {
 	out := make([]ProviderConfig, len(c.Providers))
 	copy(out, c.Providers)
 	for i := range out {
+		models := make([]any, len(out[i].Models))
+		for j, m := range out[i].Models {
+			mc := ToModelConfig(m)
+			if mc.Name == "" {
+				mc.Name = mc.ID
+			}
+			models[j] = mc
+		}
+		out[i].Models = models
 		if out[i].APIType == "" {
 			out[i].APIType = ApiTypeChatCompletions
 		}
 		if out[i].Vendor == "" {
 			out[i].Vendor = "opencode"
+		}
+		if out[i].Name == "" {
+			out[i].Name = out[i].ID
 		}
 	}
 	return out
@@ -124,6 +391,48 @@ func Load(path string) (Config, error) {
 	}
 	if v := os.Getenv("LOG_LEVEL"); v != "" {
 		cfg.LogLevel = v
+	}
+	for i := range cfg.Providers {
+		cfg.Providers[i].Authorization = expandEnv(cfg.Providers[i].Authorization)
+		cfg.Providers[i].URL = expandEnv(cfg.Providers[i].URL)
+		cfg.Providers[i].Proxy = expandEnv(cfg.Providers[i].Proxy)
+		for j := range cfg.Providers[i].Models {
+			switch v := cfg.Providers[i].Models[j].(type) {
+			case string:
+				// leave as-is
+			case ModelConfig:
+				v.URL = expandEnv(v.URL)
+				v.Authorization = expandEnv(v.Authorization)
+				cfg.Providers[i].Models[j] = v
+			case *ModelConfig:
+				if v != nil {
+					cp := *v
+					cp.URL = expandEnv(cp.URL)
+					cp.Authorization = expandEnv(cp.Authorization)
+					cfg.Providers[i].Models[j] = &cp
+				}
+			case map[string]any:
+				cp := make(map[string]any, len(v))
+				for k, val := range v {
+					cp[k] = val
+				}
+				if u, ok := v["url"].(string); ok {
+					cp["url"] = expandEnv(u)
+				}
+				if a, ok := v["authorization"].(string); ok {
+					cp["authorization"] = expandEnv(a)
+				}
+				cfg.Providers[i].Models[j] = cp
+			case map[string]string:
+				if u, ok := v["url"]; ok {
+					v["url"] = expandEnv(u)
+				}
+				if a, ok := v["authorization"]; ok {
+					v["authorization"] = expandEnv(a)
+				}
+				cfg.Providers[i].Models[j] = v
+			}
+		}
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -199,11 +508,63 @@ func (c Config) Validate() error {
 			apiType = ApiTypeChatCompletions
 		}
 		for j, m := range p.Models {
-			if strings.TrimSpace(m) == "" {
+			if s, ok := m.(string); ok && s != strings.TrimSpace(s) {
+				return fmt.Errorf("providers[%d] (%s): models[%d] must not have surrounding whitespace", i, p.ID, j)
+			}
+			if mp, ok := m.(map[string]any); ok {
+				if id, ok := mp["id"].(string); ok && id != strings.TrimSpace(id) {
+					return fmt.Errorf("providers[%d] (%s): models[%d] must not have surrounding whitespace", i, p.ID, j)
+				}
+			}
+			if ms, ok := m.(map[string]string); ok {
+				if id, ok := ms["id"]; ok && id != strings.TrimSpace(id) {
+					return fmt.Errorf("providers[%d] (%s): models[%d] must not have surrounding whitespace", i, p.ID, j)
+				}
+			}
+			if mc, ok := m.(ModelConfig); ok {
+				if mc.ID != strings.TrimSpace(mc.ID) || mc.Name != strings.TrimSpace(mc.Name) || mc.URL != strings.TrimSpace(mc.URL) || mc.Authorization != strings.TrimSpace(mc.Authorization) || string(mc.APIType) != strings.TrimSpace(string(mc.APIType)) {
+					return fmt.Errorf("providers[%d] (%s): models[%d] must not have surrounding whitespace", i, p.ID, j)
+				}
+			}
+			if pmc, ok := m.(*ModelConfig); ok && pmc != nil {
+				if pmc.ID != strings.TrimSpace(pmc.ID) || pmc.Name != strings.TrimSpace(pmc.Name) || pmc.URL != strings.TrimSpace(pmc.URL) || pmc.Authorization != strings.TrimSpace(pmc.Authorization) || string(pmc.APIType) != strings.TrimSpace(string(pmc.APIType)) {
+					return fmt.Errorf("providers[%d] (%s): models[%d] must not have surrounding whitespace", i, p.ID, j)
+				}
+			}
+			if mp, ok := m.(map[string]any); ok {
+				for _, key := range []string{"id", "name", "url", "authorization", "api_type"} {
+					if v, ok := mp[key].(string); ok && v != strings.TrimSpace(v) {
+						return fmt.Errorf("providers[%d] (%s): models[%d] must not have surrounding whitespace", i, p.ID, j)
+					}
+				}
+			}
+			if ms, ok := m.(map[string]string); ok {
+				for _, key := range []string{"id", "name", "url", "authorization", "api_type"} {
+					if v, ok := ms[key]; ok && v != strings.TrimSpace(v) {
+						return fmt.Errorf("providers[%d] (%s): models[%d] must not have surrounding whitespace", i, p.ID, j)
+					}
+				}
+			}
+			id := ModelID(m)
+			if id == "" {
 				return fmt.Errorf("providers[%d] (%s): models[%d] must not be empty", i, p.ID, j)
 			}
-			if m != strings.TrimSpace(m) {
-				return fmt.Errorf("providers[%d] (%s): models[%d] must not have surrounding whitespace", i, p.ID, j)
+			mc := ToModelConfig(m)
+			if mc.APIType != "" {
+				switch mc.APIType {
+				case ApiTypeChatCompletions, ApiTypeMessages, ApiTypeResponses, ApiTypeSystemone, ApiTypeEmbeddings, ApiTypeModerations:
+				default:
+					return fmt.Errorf("providers[%d] (%s): models[%d]: unknown api_type: %s", i, p.ID, j, mc.APIType)
+				}
+			}
+			if mc.URL != "" {
+				u, err := url.ParseRequestURI(mc.URL)
+				if err != nil {
+					return fmt.Errorf("providers[%d] (%s): models[%d]: invalid url: %w", i, p.ID, j, err)
+				}
+				if u.Scheme != "http" && u.Scheme != "https" {
+					return fmt.Errorf("providers[%d] (%s): models[%d]: invalid url scheme: %s", i, p.ID, j, u.Scheme)
+				}
 			}
 		}
 		if apiType == ApiTypeChatCompletions {
@@ -221,21 +582,22 @@ func (c Config) Validate() error {
 		if apiType == "" {
 			apiType = ApiTypeChatCompletions
 		}
-		if apiType != ApiTypeChatCompletions {
+		if apiType != ApiTypeChatCompletions && apiType != ApiTypeSystemone {
 			continue
 		}
 		for _, m := range p.Models {
-			if m == "*" {
+			id := ModelID(m)
+			if id == "*" {
 				catchAllCount++
 				if catchAllCount > 1 {
 					return fmt.Errorf("multiple catch-all (\"*\") chat providers: %s", p.ID)
 				}
 				continue
 			}
-			if prev, ok := modelOwners[m]; ok {
-				return fmt.Errorf("model %q claimed by multiple providers: %s, %s", m, prev, p.ID)
+			if prev, ok := modelOwners[id]; ok {
+				return fmt.Errorf("model %q claimed by multiple providers: %s, %s", id, prev, p.ID)
 			}
-			modelOwners[m] = p.ID
+			modelOwners[id] = p.ID
 		}
 	}
 	return nil
@@ -252,4 +614,21 @@ func (c Config) HasAuth() bool {
 
 func (c Config) Timeout() time.Duration {
 	return time.Duration(c.TimeoutMs) * time.Millisecond
+}
+
+var envVar = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
+
+func expandEnv(s string) string {
+	return envVar.ReplaceAllStringFunc(s, func(m string) string {
+		var key string
+		if strings.HasPrefix(m, "${") {
+			key = m[2 : len(m)-1]
+		} else {
+			key = m[1:]
+		}
+		if v, ok := os.LookupEnv(key); ok {
+			return v
+		}
+		return m
+	})
 }
