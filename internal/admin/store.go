@@ -2,12 +2,17 @@ package admin
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/devstroop/ai-gateway/internal/storage"
 )
 
 var dummyPasswordHash []byte
@@ -34,65 +39,82 @@ type Session struct {
 	ExpiresAt time.Time
 }
 
+type LogEntry struct {
+	Method     string    `json:"method"`
+	Path       string    `json:"path"`
+	Status     int       `json:"status"`
+	DurationMs int64     `json:"duration_ms"`
+	At         time.Time `json:"at"`
+}
+
+type AuditEntry struct {
+	At     time.Time `json:"at"`
+	Actor  string    `json:"actor"`
+	Action string    `json:"action"`
+	Target string    `json:"target"`
+}
+
 var ErrSetupComplete = errors.New("setup already completed")
 
 type Store struct {
+	db       *storage.DB
 	mu       sync.RWMutex
 	setupMu  sync.Mutex
-	users    map[string]*User
 	sessions map[string]*Session
+	logs     []LogEntry
+	usage    map[string]int
+	audit    []AuditEntry
 }
 
-func NewStore() *Store {
-	return &Store{users: map[string]*User{}, sessions: map[string]*Session{}}
+func NewStore(db *storage.DB) *Store {
+	return &Store{db: db, sessions: map[string]*Session{}, usage: map[string]int{}, logs: make([]LogEntry, 0, 200), audit: make([]AuditEntry, 0, 200)}
 }
 
 func (s *Store) Authenticate(username, password string) (User, bool) {
-	s.mu.RLock()
-	u, ok := s.users[username]
-	var hash string
-	if ok {
-		hash = u.PasswordHash
-	}
-	s.mu.RUnlock()
-	if !ok {
+	if s.db == nil {
 		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(password))
 		return User{}, false
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)); err != nil {
+	u, ok, err := s.db.GetAdminUser(username)
+	if err != nil || !ok {
+		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(password))
 		return User{}, false
 	}
-	// Revalidate that the password hash has not changed concurrently.
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	u2, ok := s.users[username]
-	if !ok || u2.PasswordHash != hash {
+	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)); err != nil {
 		return User{}, false
 	}
-	safe := *u2
-	safe.PasswordHash = ""
+	// Revalidate password hash after bcrypt verification.
+	u2, ok2, err2 := s.db.GetAdminUser(username)
+	if err2 != nil || !ok2 || u2.PasswordHash != u.PasswordHash {
+		return User{}, false
+	}
+	safe := User{ID: u2.Username, Username: u2.Username, Role: u2.Role}
 	return safe, true
 }
 
-func (s *Store) GetUser(username string) (User, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	u, ok := s.users[username]
-	if !ok {
-		return User{}, false
+func (s *Store) GetUser(username string) (User, bool, error) {
+	if s.db == nil {
+		return User{}, false, errors.New("no db")
 	}
-	safe := *u
-	safe.PasswordHash = ""
-	return safe, true
+	u, ok, err := s.db.GetAdminUser(username)
+	if err != nil {
+		return User{}, false, err
+	}
+	if !ok {
+		return User{}, false, nil
+	}
+	return User{ID: u.Username, Username: u.Username, Role: u.Role}, true, nil
 }
 
 func (s *Store) CreateSession(username string) (Session, error) {
-	s.mu.RLock()
-	if _, ok := s.users[username]; !ok {
-		s.mu.RUnlock()
+	if s.db == nil {
+		return Session{}, errors.New("no db")
+	}
+	if _, ok, err := s.db.GetAdminUser(username); err != nil {
+		return Session{}, err
+	} else if !ok {
 		return Session{}, errors.New("user not found")
 	}
-	s.mu.RUnlock()
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		return Session{}, err
@@ -106,8 +128,10 @@ func (s *Store) CreateSession(username string) (Session, error) {
 	sess := Session{ID: id, Username: username, CSRFToken: csrf, ExpiresAt: time.Now().Add(12 * time.Hour)}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Re-check user existence and sweep expired sessions.
-	if _, ok := s.users[username]; !ok {
+	// Revalidate user existence after acquiring the lock.
+	if _, ok, err := s.db.GetAdminUser(username); err != nil {
+		return Session{}, err
+	} else if !ok {
 		return Session{}, errors.New("user not found")
 	}
 	now := time.Now()
@@ -147,19 +171,179 @@ func (s *Store) DeleteSession(id string) {
 	s.mu.Unlock()
 }
 
-func (s *Store) ListUsers() []User {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]User, 0, len(s.users))
-	for _, u := range s.users {
-		safe := *u
-		safe.PasswordHash = ""
-		out = append(out, safe)
+func (s *Store) ListSessions() []Session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Session, 0, len(s.sessions))
+	now := time.Now()
+	for id, ss := range s.sessions {
+		if now.After(ss.ExpiresAt) {
+			delete(s.sessions, id)
+			continue
+		}
+		cp := *ss
+		cp.CSRFToken = ""
+		out = append(out, cp)
 	}
 	return out
 }
 
+func (s *Store) ListApiKeys() []storage.AdminApiKey {
+	keys, err := s.ListApiKeysWithError()
+	if err != nil {
+		return nil
+	}
+	return keys
+}
+
+func (s *Store) HasApiKeys() bool {
+	if s.db == nil {
+		return false
+	}
+	keys, err := s.db.ListAdminApiKeys()
+	if err != nil {
+		// Fail closed: treat a storage error as keys possibly existing.
+		return true
+	}
+	return len(keys) > 0
+}
+
+func (s *Store) ListApiKeysWithError() ([]storage.AdminApiKey, error) {
+	if s.db == nil {
+		return nil, errors.New("no db")
+	}
+	return s.db.ListAdminApiKeys()
+}
+
+func (s *Store) GetAdminApiKeyByHash(hash string) (storage.AdminApiKey, bool, error) {
+	if s.db == nil {
+		return storage.AdminApiKey{}, false, errors.New("no db")
+	}
+	return s.db.GetAdminApiKeyByHash(hash)
+}
+
+func (s *Store) CreateApiKey(name, role, owner string) (string, error) {
+	if s.db == nil {
+		return "", errors.New("no db")
+	}
+	if name == "" {
+		return "", errors.New("name required")
+	}
+	if role == "" {
+		role = "user"
+	}
+	if role != "admin" && role != "user" {
+		return "", errors.New("invalid role")
+	}
+	if owner == "" {
+		owner = name
+	}
+	if _, ok, err := s.db.GetAdminApiKey(name); err != nil {
+		return "", err
+	} else if ok {
+		return "", errors.New("key already exists")
+	}
+	// generate secret
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	secret := hex.EncodeToString(b)
+	sum := sha256.Sum256([]byte(secret))
+	hash := "sha256:" + hex.EncodeToString(sum[:])
+	if err := s.db.CreateAdminApiKey(name, hash, role, owner); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") || strings.Contains(strings.ToLower(err.Error()), "primary key") {
+			return "", errors.New("key already exists")
+		}
+		return "", err
+	}
+	return secret, nil
+}
+
+func (s *Store) DeleteApiKey(name string) error {
+	if s.db == nil {
+		return errors.New("no db")
+	}
+	if err := s.db.DeleteAdminApiKey(name); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("key not found")
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *Store) ListCustomModels() []storage.AdminModel {
+	models, err := s.ListCustomModelsWithError()
+	if err != nil {
+		return nil
+	}
+	return models
+}
+
+func (s *Store) ListCustomModelsWithError() ([]storage.AdminModel, error) {
+	if s.db == nil {
+		return nil, errors.New("no db")
+	}
+	return s.db.ListAdminModels()
+}
+
+func (s *Store) CreateCustomModel(m storage.AdminModel) error {
+	if s.db == nil {
+		return errors.New("no db")
+	}
+	if m.ID == "" {
+		return errors.New("model id required")
+	}
+	if err := s.db.CreateAdminModel(m); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") || strings.Contains(strings.ToLower(err.Error()), "primary key") {
+			return errors.New("model already exists")
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *Store) DeleteCustomModel(id string) error {
+	if s.db == nil {
+		return errors.New("no db")
+	}
+	if err := s.db.DeleteAdminModel(id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("model not found")
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *Store) ListUsers() []User {
+	users, err := s.ListUsersWithError()
+	if err != nil {
+		return nil
+	}
+	return users
+}
+
+func (s *Store) ListUsersWithError() ([]User, error) {
+	if s.db == nil {
+		return nil, errors.New("no db")
+	}
+	users, err := s.db.ListAdminUsers()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]User, 0, len(users))
+	for _, u := range users {
+		out = append(out, User{ID: u.Username, Username: u.Username, Role: u.Role})
+	}
+	return out, nil
+}
+
 func (s *Store) CreateUser(username, password, role string) error {
+	if s.db == nil {
+		return errors.New("no db")
+	}
 	if username == "" || password == "" {
 		return errors.New("username and password required")
 	}
@@ -169,35 +353,50 @@ func (s *Store) CreateUser(username, password, role string) error {
 	if role != "admin" && role != "user" {
 		return errors.New("invalid role")
 	}
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
+	if _, ok, err := s.db.GetAdminUser(username); err != nil {
+		return err
+	} else if ok {
+		return errors.New("user already exists")
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.users[username]; ok {
-		return errors.New("user already exists")
+	if err := s.db.CreateAdminUser(username, string(hash), role); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") || strings.Contains(strings.ToLower(err.Error()), "primary key") {
+			return errors.New("user already exists")
+		}
+		return err
 	}
-	s.users[username] = &User{ID: username, Username: username, PasswordHash: string(hash), Role: role}
 	return nil
 }
 
 func (s *Store) ChangePassword(username, newPassword string) error {
+	if s.db == nil {
+		return errors.New("no db")
+	}
 	if newPassword == "" {
 		return errors.New("password required")
+	}
+	if _, ok, err := s.db.GetAdminUser(username); err != nil {
+		return err
+	} else if !ok {
+		return errors.New("user not found")
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
 	if err != nil {
 		return err
 	}
+	if err := s.db.UpdateAdminUserPassword(username, string(hash)); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("user not found")
+		}
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	u, ok := s.users[username]
-	if !ok {
-		return errors.New("user not found")
-	}
-	u.PasswordHash = string(hash)
-	// Revoke all sessions for this user.
 	for id, sess := range s.sessions {
 		if sess.Username == username {
 			delete(s.sessions, id)
@@ -206,61 +405,41 @@ func (s *Store) ChangePassword(username, newPassword string) error {
 	return nil
 }
 
-func (s *Store) SetupAdmin(username, password string) error {
-	if username == "" || password == "" {
-		return errors.New("username and password required")
-	}
-	s.mu.RLock()
-	if len(s.users) > 0 {
-		s.mu.RUnlock()
-		return ErrSetupComplete
-	}
-	if _, ok := s.users[username]; ok {
-		s.mu.RUnlock()
-		return errors.New("user already exists")
-	}
-	s.mu.RUnlock()
-
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	if err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.users) > 0 {
-		return ErrSetupComplete
-	}
-	if _, ok := s.users[username]; ok {
-		return errors.New("user already exists")
-	}
-	s.users[username] = &User{ID: username, Username: username, PasswordHash: string(hash), Role: "admin"}
-	return nil
+func (s *Store) SetupAdminSession(username, password string) (Session, error) {
+	sess, err := s.setupAdminSession(username, password)
+	return sess, err
 }
 
-func (s *Store) SetupAdminSession(username, password string) (Session, error) {
+func (s *Store) setupAdminSession(username, password string) (Session, error) {
 	if username == "" || password == "" {
 		return Session{}, errors.New("username and password required")
 	}
-	// Serialize setup attempts so concurrent requests don't all pay bcrypt cost.
+	if s.db == nil {
+		return Session{}, errors.New("no db")
+	}
 	s.setupMu.Lock()
 	defer s.setupMu.Unlock()
-	// Check completion before expensive hashing to avoid CPU DoS on an
-	// unauthenticated endpoint.
-	s.mu.RLock()
-	if len(s.users) > 0 {
-		s.mu.RUnlock()
+
+	count, err := s.db.AdminUserCount()
+	if err != nil {
+		return Session{}, err
+	}
+	if count > 0 {
 		return Session{}, ErrSetupComplete
 	}
-	if _, ok := s.users[username]; ok {
-		s.mu.RUnlock()
+	if _, ok, err := s.db.GetAdminUser(username); err != nil {
+		return Session{}, err
+	} else if ok {
 		return Session{}, errors.New("user already exists")
 	}
-	s.mu.RUnlock()
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return Session{}, err
 	}
+
+	// Generate session token material before committing the user, so a failure
+	// here does not leave setup permanently marked complete.
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		return Session{}, err
@@ -271,42 +450,138 @@ func (s *Store) SetupAdminSession(username, password string) (Session, error) {
 		return Session{}, err
 	}
 	csrf := hex.EncodeToString(b2)
-	sess := Session{ID: id, Username: username, CSRFToken: csrf, ExpiresAt: time.Now().Add(12 * time.Hour)}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.users) > 0 {
+
+	// Re-validate after hashing to avoid races on the unauthenticated endpoint.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Session{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// Database-level serialization guard: atomically claim setup.
+	res, err := tx.Exec(`UPDATE setup_state SET done = 1 WHERE id = 1 AND done = 0`)
+	if err != nil {
+		return Session{}, err
+	}
+	ra, _ := res.RowsAffected()
+	if ra == 0 {
 		return Session{}, ErrSetupComplete
 	}
-	if _, ok := s.users[username]; ok {
+	var txCount int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM admin_users`).Scan(&txCount); err != nil {
+		return Session{}, err
+	}
+	if txCount > 0 {
+		// roll back guard
+		_, _ = tx.Exec(`UPDATE setup_state SET done = 0 WHERE id = 1`)
+		return Session{}, ErrSetupComplete
+	}
+	var exists int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM admin_users WHERE username = ?`, username).Scan(&exists); err != nil {
+		return Session{}, err
+	}
+	if exists > 0 {
 		return Session{}, errors.New("user already exists")
 	}
-	s.users[username] = &User{ID: username, Username: username, PasswordHash: string(hash), Role: "admin"}
+	if _, err := tx.Exec(`INSERT INTO admin_users (username, password_hash, role) VALUES (?, ?, ?)`, username, string(hash), "admin"); err != nil {
+		return Session{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Session{}, err
+	}
+	sess := Session{ID: id, Username: username, CSRFToken: csrf, ExpiresAt: time.Now().Add(12 * time.Hour)}
+
+	s.mu.Lock()
 	s.sessions[id] = &sess
+	s.mu.Unlock()
 	return sess, nil
 }
 
-func (s *Store) SetupComplete() bool {
+func (s *Store) AdminUserCount() (int, error) {
+	if s.db == nil {
+		return 0, nil
+	}
+	return s.db.AdminUserCount()
+}
+
+func (s *Store) RecordRequest(method, path string, status int, durationMs int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := LogEntry{Method: method, Path: path, Status: status, DurationMs: durationMs, At: time.Now()}
+	s.logs = append(s.logs, entry)
+	if len(s.logs) > 200 {
+		s.logs = s.logs[len(s.logs)-200:]
+	}
+	s.usage["requests"]++
+	if status >= 400 {
+		s.usage["errors"]++
+	}
+}
+
+func (s *Store) RecentLogs() []LogEntry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.users) > 0
+	out := make([]LogEntry, len(s.logs))
+	copy(out, s.logs)
+	return out
+}
+
+func (s *Store) UsageStats() map[string]int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]int, len(s.usage))
+	for k, v := range s.usage {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *Store) RecordAudit(actor, action, target string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.audit = append(s.audit, AuditEntry{At: time.Now(), Actor: actor, Action: action, Target: target})
+	if len(s.audit) > 500 {
+		s.audit = s.audit[len(s.audit)-500:]
+	}
+}
+
+func (s *Store) RecentAudit() []AuditEntry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]AuditEntry, len(s.audit))
+	copy(out, s.audit)
+	return out
+}
+
+func (s *Store) SetupComplete() bool {
+	if s.db == nil {
+		return false
+	}
+	count, err := s.db.AdminUserCount()
+	if err != nil {
+		return false
+	}
+	return count > 0
 }
 
 func (s *Store) AuthenticateAndCreateSession(username, password string) (Session, User, error) {
-	s.mu.RLock()
-	u, ok := s.users[username]
-	var hash string
-	if ok {
-		hash = u.PasswordHash
-	}
-	s.mu.RUnlock()
-	if !ok {
+	if s.db == nil {
 		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(password))
 		return Session{}, User{}, errors.New("invalid credentials")
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)); err != nil {
+	u, ok, err := s.db.GetAdminUser(username)
+	if err != nil || !ok {
+		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(password))
 		return Session{}, User{}, errors.New("invalid credentials")
 	}
-	// Generate tokens before acquiring the lock to reduce contention.
+	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)); err != nil {
+		return Session{}, User{}, errors.New("invalid credentials")
+	}
+	// Revalidate password hash after bcrypt verification.
+	u2, ok2, err2 := s.db.GetAdminUser(username)
+	if err2 != nil || !ok2 || u2.PasswordHash != u.PasswordHash {
+		return Session{}, User{}, errors.New("invalid credentials")
+	}
+	u = u2
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		return Session{}, User{}, err
@@ -317,22 +592,28 @@ func (s *Store) AuthenticateAndCreateSession(username, password string) (Session
 		return Session{}, User{}, err
 	}
 	csrf := hex.EncodeToString(b2)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	u2, ok := s.users[username]
-	if !ok || u2.PasswordHash != hash {
+	sess := Session{ID: id, Username: username, CSRFToken: csrf, ExpiresAt: time.Now().Add(12 * time.Hour)}
+	// Revalidate password hash after token generation.
+	u3, ok3, err3 := s.db.GetAdminUser(username)
+	if err3 != nil || !ok3 || u3.PasswordHash != u.PasswordHash {
 		return Session{}, User{}, errors.New("invalid credentials")
 	}
+	u = u3
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Revalidate under lock to close the window with concurrent password changes.
+	u4, ok4, err4 := s.db.GetAdminUser(username)
+	if err4 != nil || !ok4 || u4.PasswordHash != u.PasswordHash {
+		return Session{}, User{}, errors.New("invalid credentials")
+	}
+	u = u4
 	now := time.Now()
 	for sid, ss := range s.sessions {
 		if now.After(ss.ExpiresAt) {
 			delete(s.sessions, sid)
 		}
 	}
-	sess := Session{ID: id, Username: username, CSRFToken: csrf, ExpiresAt: time.Now().Add(12 * time.Hour)}
 	s.sessions[id] = &sess
-	safe := *u2
-	safe.PasswordHash = ""
+	safe := User{ID: u.Username, Username: u.Username, Role: u.Role}
 	return sess, safe, nil
 }
