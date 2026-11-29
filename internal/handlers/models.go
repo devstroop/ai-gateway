@@ -440,10 +440,16 @@ func fetchUpstreamModels(ctx context.Context, p config.ProviderConfig, logger *s
 			cacheNegative(cacheKey)
 			return []string(nil), nil
 		}
-		endpoint := base
-		if !strings.HasSuffix(endpoint, "/models") {
-			endpoint += "/models"
+		u, err := url.Parse(strings.TrimSpace(base))
+		if err != nil {
+			cacheNegative(cacheKey)
+			return []string(nil), nil
 		}
+		u.Path = strings.TrimRight(u.Path, "/")
+		if !strings.HasSuffix(u.Path, "/models") {
+			u.Path = u.Path + "/models"
+		}
+		endpoint := u.String()
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, endpoint, nil)
