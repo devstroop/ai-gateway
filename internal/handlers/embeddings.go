@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 
 	"github.com/devstroop/ai-gateway/internal/config"
 	"github.com/devstroop/ai-gateway/internal/proxy"
@@ -16,21 +17,33 @@ import (
 )
 
 type EmbeddingsHandler struct {
-	Cfg    config.Config
-	Logger *slog.Logger
+	Cfg       config.Config
+	SharedCfg *atomic.Pointer[config.Config]
+	Logger    *slog.Logger
 }
 
-func NewEmbeddingsHandler(cfg config.Config, logger *slog.Logger) *EmbeddingsHandler {
+func NewEmbeddingsHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger) *EmbeddingsHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &EmbeddingsHandler{Cfg: cfg, Logger: logger}
+	if sharedCfg == nil {
+		sharedCfg = new(atomic.Pointer[config.Config])
+		c := CloneConfig(cfg)
+		sharedCfg.Store(&c)
+	}
+	return &EmbeddingsHandler{Cfg: cfg, SharedCfg: sharedCfg, Logger: logger}
 }
 
 func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is supported")
 		return
+	}
+	cfg := h.Cfg
+	if h.SharedCfg != nil {
+		if p := h.SharedCfg.Load(); p != nil {
+			cfg = *p
+		}
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32*1024*1024))
 	if err != nil {
@@ -50,7 +63,7 @@ func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	providers := h.Cfg.EffectiveProviders()
+	providers := cfg.EffectiveProviders()
 	var embeddings []config.ProviderConfig
 	for _, p := range providers {
 		if p.APIType == config.ApiTypeEmbeddings {
@@ -78,7 +91,7 @@ func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// exact
 		for _, p := range usable {
 			for _, m := range p.Models {
-				if m == parsed.Model {
+				if config.ModelID(m) == parsed.Model {
 					selected = p
 					selectedSet = true
 					break
@@ -92,7 +105,7 @@ func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !selectedSet {
 			for _, p := range usable {
 				for _, m := range p.Models {
-					if m == "*" {
+					if config.ModelID(m) == "*" {
 						selected = p
 						selectedSet = true
 						break
@@ -131,13 +144,40 @@ func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if mc, ok := selected.ModelConfig(parsed.Model); ok && mc.URL != "" {
+		selected.URL = mc.URL
+	}
+
 	breaker := resilience.Get(selected.ID)
 	if !breaker.Allow() {
 		writeError(w, http.StatusServiceUnavailable, "circuit_open", "Provider temporarily unavailable")
 		return
 	}
 
-	target := strings.TrimRight(strings.TrimSpace(selected.URL), "/") + "/v1/embeddings"
+	upstreamURL := strings.TrimRight(strings.TrimSpace(selected.URL), "/")
+	const embSuffix = "/embeddings"
+	if !strings.HasSuffix(upstreamURL, embSuffix) {
+		// If the base URL does not already end in a version segment, add /v1.
+		parts := strings.Split(strings.TrimRight(upstreamURL, "/"), "/")
+		last := ""
+		if len(parts) > 0 {
+			last = parts[len(parts)-1]
+		}
+		isVersion := len(last) > 1 && last[0] == 'v'
+		if isVersion {
+			for _, c := range last[1:] {
+				if c < '0' || c > '9' {
+					isVersion = false
+					break
+				}
+			}
+		}
+		if !isVersion {
+			upstreamURL += "/v1"
+		}
+		upstreamURL += embSuffix
+	}
+	target := upstreamURL
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to build request")
@@ -148,7 +188,7 @@ func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		req.Header.Set("Authorization", auth)
 	}
 
-	client, err := proxy.NewClient(selected.Proxy, h.Cfg.Timeout())
+	client, err := proxy.NewClient(selected.Proxy, cfg.Timeout())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to build client")
 		return
