@@ -143,7 +143,7 @@ func migrate(db *sql.DB) error {
 			args = append(args, "'url', COALESCE(url,'')")
 		}
 		if cols["providers"] {
-			args = append(args, "'providers', json(COALESCE(NULLIF(providers, ''),'[]'))")
+			args = append(args, "'providers', CASE WHEN providers IS NULL OR TRIM(providers)='' OR json_valid(providers)=0 THEN json('[]') ELSE json(providers) END")
 		}
 		if cols["context_window"] {
 			args = append(args, "'context_window', CAST(COALESCE(context_window,0) AS INTEGER)")
@@ -152,10 +152,10 @@ func migrate(db *sql.DB) error {
 			args = append(args, "'max_tokens', CAST(COALESCE(max_tokens,0) AS INTEGER)")
 		}
 		if cols["input_modalities"] {
-			args = append(args, "'input_modalities', json(COALESCE(NULLIF(input_modalities, ''),'[]'))")
+			args = append(args, "'input_modalities', CASE WHEN input_modalities IS NULL OR TRIM(input_modalities)='' OR json_valid(input_modalities)=0 THEN json('[]') ELSE json(input_modalities) END")
 		}
 		if cols["output_modalities"] {
-			args = append(args, "'output_modalities', json(COALESCE(NULLIF(output_modalities, ''),'[]'))")
+			args = append(args, "'output_modalities', CASE WHEN output_modalities IS NULL OR TRIM(output_modalities)='' OR json_valid(output_modalities)=0 THEN json('[]') ELSE json(output_modalities) END")
 		}
 		sqlStmt := `INSERT OR IGNORE INTO models (id, data) SELECT id, json_object(` + strings.Join(args, ", ") + `) FROM admin_models`
 		if _, err := tx.Exec(sqlStmt); err != nil {
