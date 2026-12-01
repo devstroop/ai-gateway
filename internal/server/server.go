@@ -68,7 +68,10 @@ func New(cfg config.Config, logger *slog.Logger) *Server {
 		if db == nil {
 			return false
 		}
-		return len(cfg.EffectiveProviders()) > 0
+		if err := db.Ping(); err != nil {
+			return false
+		}
+		return true
 	}
 	mux.HandleFunc("/ready", health.ReadyHandler(readyCheck))
 	var runtimeSettings *storage.RuntimeSettings
