@@ -16,6 +16,7 @@ import (
 	"github.com/devstroop/ai-gateway/internal/config"
 	"github.com/devstroop/ai-gateway/internal/handlers"
 	"github.com/devstroop/ai-gateway/internal/health"
+	"github.com/devstroop/ai-gateway/internal/metrics"
 	"github.com/devstroop/ai-gateway/internal/middleware"
 	"github.com/devstroop/ai-gateway/internal/storage"
 )
@@ -31,7 +32,7 @@ type Server struct {
 func New(cfg config.Config, logger *slog.Logger) *Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", health.Health)
-	mux.HandleFunc("/ready", health.ReadyHandler(nil))
+	mux.HandleFunc("/metrics", metrics.Handler())
 
 	hasChatProvider := false
 	for _, p := range cfg.EffectiveProviders() {
@@ -63,6 +64,13 @@ func New(cfg config.Config, logger *slog.Logger) *Server {
 		}
 		os.Exit(1)
 	}
+	readyCheck := func() bool {
+		if db == nil {
+			return false
+		}
+		return len(cfg.EffectiveProviders()) > 0
+	}
+	mux.HandleFunc("/ready", health.ReadyHandler(readyCheck))
 	var runtimeSettings *storage.RuntimeSettings
 	if err == nil && db != nil {
 		runtimeSettings = storage.NewRuntimeSettings(db)
@@ -299,6 +307,9 @@ func New(cfg config.Config, logger *slog.Logger) *Server {
 	handler = middleware.Logging(logger)(handler)
 	handler = middleware.RequestID(handler)
 	handler = middleware.Recover(logger)(handler)
+	handler = metrics.Middleware()(handler)
+	origins := cfg.Server.CORSOrigins
+	handler = middleware.CORS(origins)(handler)
 
 	s.http = &http.Server{
 		Addr:              net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port)),

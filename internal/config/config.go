@@ -14,8 +14,9 @@ import (
 )
 
 type ServerConfig struct {
-	Host string `toml:"host"`
-	Port int    `toml:"port"`
+	Host        string   `toml:"host"`
+	Port        int      `toml:"port"`
+	CORSOrigins []string `toml:"cors_origins"`
 }
 
 type ApiType string
@@ -409,6 +410,17 @@ func Load(path string) (Config, error) {
 	}
 	if v := os.Getenv("LOG_LEVEL"); v != "" {
 		cfg.LogLevel = v
+	}
+	if v := os.Getenv("GATEWAY_CORS_ORIGINS"); v != "" {
+		parts := strings.Split(v, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				out = append(out, p)
+			}
+		}
+		cfg.Server.CORSOrigins = out
 	}
 	for i := range cfg.Providers {
 		cfg.Providers[i].Authorization = expandEnv(cfg.Providers[i].Authorization)

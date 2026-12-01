@@ -44,7 +44,7 @@ func Middleware(shared *atomic.Pointer[config.Config], fallback config.Config, s
 					cfg = *p
 				}
 			}
-			if r.URL.Path == "/health" || r.URL.Path == "/ready" {
+			if r.URL.Path == "/health" || r.URL.Path == "/ready" || r.URL.Path == "/metrics" {
 				next.ServeHTTP(w, r)
 				return
 			}
