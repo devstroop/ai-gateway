@@ -2,8 +2,11 @@ package metrics
 
 import (
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -103,22 +106,37 @@ func Middleware() func(http.Handler) http.Handler {
 func Handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		fmt.Fprintf(w, "# HELP ai_gateway_requests_total Total number of HTTP requests.\n")
-		fmt.Fprintf(w, "# TYPE ai_gateway_requests_total counter\n")
-		fmt.Fprintf(w, "ai_gateway_requests_total %d\n", requestsTotal.Load())
-		fmt.Fprintf(w, "# HELP ai_gateway_requests_by_status Total HTTP requests by status code.\n")
-		fmt.Fprintf(w, "# TYPE ai_gateway_requests_by_status counter\n")
+		// Build the whole exposition before writing so a failure while
+		// assembling it cannot leave the client with a truncated body. The
+		// single write can still be partially flushed by the transport, so this
+		// narrows the window rather than eliminating it.
+		lines := []string{
+			"# HELP ai_gateway_requests_total Total number of HTTP requests.",
+			"# TYPE ai_gateway_requests_total counter",
+			fmt.Sprintf("ai_gateway_requests_total %d", requestsTotal.Load()),
+			"# HELP ai_gateway_requests_by_status Total HTTP requests by status code.",
+			"# TYPE ai_gateway_requests_by_status counter",
+		}
 		statusCounters.Range(func(key, value any) bool {
 			status := key.(int)
 			c := value.(*atomic.Int64)
-			fmt.Fprintf(w, "ai_gateway_requests_by_status{status=\"%d\"} %d\n", status, c.Load())
+			lines = append(lines, fmt.Sprintf("ai_gateway_requests_by_status{status=\"%d\"} %d", status, c.Load()))
 			return true
 		})
-		fmt.Fprintf(w, "# HELP ai_gateway_uptime_seconds Uptime in seconds.\n")
-		fmt.Fprintf(w, "# TYPE ai_gateway_uptime_seconds gauge\n")
-		fmt.Fprintf(w, "ai_gateway_uptime_seconds %f\n", time.Since(startTime).Seconds())
-		fmt.Fprintf(w, "# HELP go_goroutines Number of goroutines.\n")
-		fmt.Fprintf(w, "# TYPE go_goroutines gauge\n")
-		fmt.Fprintf(w, "go_goroutines %d\n", runtime.NumGoroutine())
+		lines = append(lines,
+			"# HELP ai_gateway_uptime_seconds Uptime in seconds.",
+			"# TYPE ai_gateway_uptime_seconds gauge",
+			fmt.Sprintf("ai_gateway_uptime_seconds %f", time.Since(startTime).Seconds()),
+			"# HELP go_goroutines Number of goroutines.",
+			"# TYPE go_goroutines gauge",
+			fmt.Sprintf("go_goroutines %d", runtime.NumGoroutine()),
+		)
+		// A write error usually means the scraper went away, but it can also
+		// indicate a server-side problem (a panicking or reused connection), so
+		// it is logged at Debug rather than dropped silently. It is not a Warn:
+		// a scraper disconnecting mid-scrape is routine.
+		if _, err := io.WriteString(w, strings.Join(lines, "\n")+"\n"); err != nil {
+			slog.Default().Debug("metrics: write exposition failed", "error", err)
+		}
 	}
 }
