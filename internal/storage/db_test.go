@@ -393,7 +393,7 @@ func TestChmodPathMaskHardensUnreadableFile(t *testing.T) {
 // a file with no owner read or write permission cannot be opened for reading
 // or writing, so stat+chmod by path is the only way to harden it. Mode 0002
 // carries the world-write bit, so the fallback must actually clear it; the
-// assertion would fail if chmodPathMaskByPath were removed.
+// assertion would fail if the path fallback were removed.
 func TestChmodPathMaskHardensUnopenableFile(t *testing.T) {
 	requireUnixPerms(t)
 	if os.Geteuid() == 0 {

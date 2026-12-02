@@ -313,17 +313,14 @@ func chmodPathMask(path string, mask os.FileMode, shouldClear func(os.FileMode) 
 	chmodFileLogged(f, path, mode&^mask)
 }
 
-// chmodPathMaskByPath is the stat+chmod fallback used only when the file
+// chmodPathMaskByPathFn is the stat+chmod fallback used only when the file
 // cannot be opened at all. It cannot avoid the stat/chmod race, but it works
 // for files the process owns yet cannot open. It returns an error instead of
 // logging so the caller can report the whole outcome in a single line; a
 // missing file is not an error (sidecars are created lazily).
-func chmodPathMaskByPath(path string, mask os.FileMode, shouldClear func(os.FileMode) bool) error {
-	return chmodPathMaskByPathFn(path, mask, shouldClear)
-}
-
-// chmodPathMaskByPathFn is the seam tests replace to inject a specific fallback
-// failure (e.g. EROFS) without needing a real read-only mount.
+//
+// It is a variable so tests can inject a specific failure (e.g. EROFS) without
+// needing a real read-only mount.
 var chmodPathMaskByPathFn = chmodPathMaskByPathImpl
 
 func chmodPathMaskByPathImpl(path string, mask os.FileMode, shouldClear func(os.FileMode) bool) error {
