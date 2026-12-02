@@ -322,6 +322,15 @@ func New(cfg config.Config, logger *slog.Logger) (*Server, error) {
 	handler = middleware.Logging(logger)(handler)
 	handler = middleware.RequestID(handler)
 	handler = middleware.Recover(logger)(handler)
+	origins := cfg.Server.CORSOrigins
+	handler = middleware.CORS(origins)(handler)
+	handler = metrics.Middleware()(handler)
+	corsMode := middleware.CORSMode(origins)
+	if corsMode == "disabled" {
+		logger.Warn("cors disabled: no origins configured; cross-origin browser requests will be blocked (set cors_origins = [\"*\"] to allow any origin)", "mode", corsMode)
+	} else {
+		logger.Info("cors configured", "mode", corsMode, "origins", origins)
+	}
 
 	s.http = &http.Server{
 		Addr:              net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port)),
