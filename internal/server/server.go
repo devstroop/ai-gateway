@@ -3,10 +3,10 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -16,6 +16,7 @@ import (
 	"github.com/devstroop/ai-gateway/internal/config"
 	"github.com/devstroop/ai-gateway/internal/handlers"
 	"github.com/devstroop/ai-gateway/internal/health"
+	"github.com/devstroop/ai-gateway/internal/metrics"
 	"github.com/devstroop/ai-gateway/internal/middleware"
 	"github.com/devstroop/ai-gateway/internal/storage"
 )
@@ -28,10 +29,29 @@ type Server struct {
 	http      *http.Server
 }
 
-func New(cfg config.Config, logger *slog.Logger) *Server {
+// New builds a Server from cfg. It returns an error instead of terminating the
+// process so callers (main, tests, embedders) can decide how to report a
+// configuration failure and still run deferred cleanup.
+func New(cfg config.Config, logger *slog.Logger) (*Server, error) {
+	// config.Load already applies GATEWAY_DB_PATH and
+	// GATEWAY_DB_HARDEN_READONLY_MAIN (env beats TOML). Callers that build a
+	// Config directly would otherwise silently lose them, and losing the
+	// hardening flag means silently falling back to "off" for a security
+	// setting. ApplyDBEnvDefaults only fills values the caller did not set, so
+	// it is a no-op when Load ran.
+	warnings, err := cfg.ApplyDBEnvDefaults()
+	if err != nil {
+		return nil, fmt.Errorf("apply database env defaults: %w", err)
+	}
+	// Report ignored environment values through the configured logger so they
+	// are formatted and filtered like every other diagnostic.
+	for _, w := range warnings {
+		logger.Warn(w)
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", health.Health)
-	mux.HandleFunc("/ready", health.ReadyHandler(nil))
+	mux.HandleFunc("/metrics", metrics.Handler())
 
 	hasChatProvider := false
 	for _, p := range cfg.EffectiveProviders() {
@@ -51,26 +71,29 @@ func New(cfg config.Config, logger *slog.Logger) *Server {
 	}
 	mux.HandleFunc("/v1/chat/completions", chatHandler.ServeHTTP)
 
-	dbPath := os.Getenv("GATEWAY_DB_PATH")
+	dbPath := cfg.Server.DBPath
 	if dbPath == "" {
 		dbPath = "gateway.db"
 	}
-	db, err := storage.Open(dbPath)
-	if err != nil || db == nil {
-		logger.Error("storage open failed", "error", err)
+	db, err := storage.OpenWithOptions(dbPath, storage.Options{
+		HardenReadOnlyMain: cfg.Server.HardenReadOnlyMainEnabled(),
+	})
+	if err != nil {
 		if db != nil {
 			_ = db.Close()
 		}
-		os.Exit(1)
+		return nil, fmt.Errorf("open storage: %w", err)
 	}
-	var runtimeSettings *storage.RuntimeSettings
-	if err == nil && db != nil {
-		runtimeSettings = storage.NewRuntimeSettings(db)
+	if db == nil {
+		// OpenWithOptions never returns (nil, nil), but a nil DB here would
+		// silently disable storage and hand the admin handlers a nil store.
+		// Treat it as a hard failure instead of running degraded.
+		return nil, errors.New("open storage: returned nil database")
 	}
-	var adminStore *admin.Store
-	if err == nil && db != nil {
-		adminStore = admin.NewStore(db)
-	}
+	readyCheck := func() bool { return db.Ping() == nil }
+	mux.HandleFunc("/ready", health.ReadyHandler(readyCheck))
+	runtimeSettings := storage.NewRuntimeSettings(db)
+	adminStore := admin.NewStore(db)
 	adminHandlers := handlers.NewAdminHandlers(adminStore, runtimeSettings, cfg, sharedCfg)
 
 	modelsHandler := handlers.NewModelsHandler(cfg, sharedCfg, adminStore, logger)
@@ -308,7 +331,7 @@ func New(cfg config.Config, logger *slog.Logger) *Server {
 		WriteTimeout:      0, // disabled: allow long/streaming responses
 		IdleTimeout:       120 * time.Second,
 	}
-	return s
+	return s, nil
 }
 
 func (s *Server) ListenAndServe(ctx context.Context) error {

@@ -25,7 +25,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	srv := server.New(cfg, logger)
+	srv, err := server.New(cfg, logger)
+	if err != nil {
+		logger.Error("server init failed", "error", err)
+		os.Exit(1)
+	}
 	if err := srv.ListenAndServe(ctx); err != nil {
 		logger.Error("server stopped", "error", err)
 		stop()
