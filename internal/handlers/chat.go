@@ -268,14 +268,15 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// Every request gets a deadline, including streams. Upstream's variant
+	// skipped the timeout entirely for streams, which lets a stalled or
+	// abandoned stream hold a connection and its goroutine forever; doubling
+	// the deadline keeps long-running streams usable while still bounding them.
 	timeout := cfg.Timeout()
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
 	if isStream {
-		// Streaming responses get a longer deadline than non-streaming
-		// requests so a stalled or abandoned stream cannot hold resources
-		// indefinitely, while still allowing long-running streams.
 		timeout = timeout * 2
 	}
 	reqCtx, cancel = context.WithTimeout(reqCtx, timeout)

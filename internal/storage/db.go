@@ -440,6 +440,10 @@ func OpenWithOptions(path string, opts Options) (*DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
+	// Permissions are hardened above via hardenPath/hardenSidecars, which
+	// operate on the parsed on-disk path and respect read-only mode. Do not
+	// chmod the raw DSN here: it is not a filesystem path, and doing so would
+	// also mutate the main DB in read-only mode.
 	db.SetMaxOpenConns(1)
 	// Busy timeout + WAL for better concurrency.
 	if _, err := db.Exec(`PRAGMA busy_timeout = 5000`); err != nil {
