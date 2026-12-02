@@ -1247,7 +1247,7 @@ func validateFetchURL(raw string) bool {
 		if v4 := ip.To4(); v4 != nil {
 			ip = v4
 		}
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
 			return false
 		}
 	}
