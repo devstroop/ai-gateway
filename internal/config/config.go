@@ -14,8 +14,26 @@ import (
 )
 
 type ServerConfig struct {
-	Host string `toml:"host"`
-	Port int    `toml:"port"`
+	Host        string   `toml:"host"`
+	Port        int      `toml:"port"`
+	CORSOrigins []string `toml:"cors_origins"`
+	// DBPath is the SQLite database path. Empty means "gateway.db".
+	DBPath string `toml:"db_path"`
+	// HardenReadOnlyMain clears the world-write bit on the main database file
+	// when opening a read-only DSN. Off by default: a read-only open must not
+	// modify a shared database, which may be intentionally world-writable.
+	//
+	// It is a pointer so "unset" is distinguishable from an explicit false: a
+	// caller that deliberately disables hardening (a --harden-readonly-main=false
+	// flag, a test, an embedder) must not be overridden by the environment.
+	// Use HardenReadOnlyMainEnabled to read it.
+	HardenReadOnlyMain *bool `toml:"harden_readonly_main"`
+}
+
+// HardenReadOnlyMainEnabled reports whether read-only main-file hardening is
+// enabled. A nil pointer means unset, which is treated as disabled.
+func (s ServerConfig) HardenReadOnlyMainEnabled() bool {
+	return s.HardenReadOnlyMain != nil && *s.HardenReadOnlyMain
 }
 
 type ApiType string
@@ -356,6 +374,74 @@ func (c Config) EffectiveProviders() []ProviderConfig {
 	return out
 }
 
+// ApplyDBEnvDefaults fills the database settings from the environment when
+// they are still at their zero values.
+//
+// Load already applies GATEWAY_DB_PATH and GATEWAY_DB_HARDEN_READONLY_MAIN
+// after the TOML file (env beats TOML). This method exists for callers that
+// build a Config directly — tests, embedders, a future flag-parsing path —
+// which would otherwise silently lose the overrides. Because
+// HardenReadOnlyMain is a security setting, losing it means silently falling
+// back to "off", so server.New calls this defensively.
+//
+// Unlike Load, it never overrides a value the caller already set: an explicit
+// DBPath or HardenReadOnlyMain (including an explicit false) wins. The
+// environment is only consumed when the value would actually be used, so a
+// stray or malformed ambient variable cannot fail construction for a caller
+// that supplied an explicit config.
+//
+// The returned warnings describe environment values that were ignored. They
+// are returned rather than logged so this package stays free of a logger
+// dependency and the caller can route them through its own handler (server.New
+// logs them with the configured logger).
+//
+// A malformed GATEWAY_DB_HARDEN_READONLY_MAIN is a warning when an explicit
+// HardenReadOnlyMain overrides it, and an error otherwise: with no explicit
+// value the variable is the only source of a security setting, so silently
+// falling back to "off" is not acceptable. A well-formed value that disagrees
+// with an explicit setting is a warning, since the operator set the variable
+// expecting it to take effect. GATEWAY_DB_PATH is not checked for disagreement:
+// it is not security-sensitive, and an explicit path is an unambiguous
+// override.
+//
+// Note that an empty DBPath is indistinguishable from unset, so the
+// environment fills it; empty already means "use the default gateway.db", so
+// this only changes which default applies.
+func (c *Config) ApplyDBEnvDefaults() ([]string, error) {
+	var warnings []string
+	if c.Server.DBPath == "" {
+		c.Server.DBPath = os.Getenv("GATEWAY_DB_PATH")
+	}
+	v := os.Getenv("GATEWAY_DB_HARDEN_READONLY_MAIN")
+	if v == "" {
+		return warnings, nil
+	}
+	b, err := parseBoolLoose(v)
+	if err != nil {
+		if c.Server.HardenReadOnlyMain != nil {
+			// The explicit value wins, so this is not fatal, but the operator
+			// clearly tried to use the variable and it was unusable.
+			warnings = append(warnings, fmt.Sprintf(
+				"ignoring invalid GATEWAY_DB_HARDEN_READONLY_MAIN %q: %v", v, err))
+			return warnings, nil
+		}
+		return warnings, fmt.Errorf("invalid GATEWAY_DB_HARDEN_READONLY_MAIN %q: %w", v, err)
+	}
+	if c.Server.HardenReadOnlyMain != nil {
+		// An explicit value (including false) wins over the environment. Warn
+		// when the two disagree, since the operator set the variable expecting
+		// it to take effect.
+		if *c.Server.HardenReadOnlyMain != b {
+			warnings = append(warnings, fmt.Sprintf(
+				"ignoring GATEWAY_DB_HARDEN_READONLY_MAIN=%t: overridden by explicit harden_readonly_main=%t",
+				b, *c.Server.HardenReadOnlyMain))
+		}
+		return warnings, nil
+	}
+	c.Server.HardenReadOnlyMain = &b
+	return warnings, nil
+}
+
 func Load(path string) (Config, error) {
 	cfg := Default()
 	if path != "" {
@@ -391,6 +477,27 @@ func Load(path string) (Config, error) {
 	}
 	if v := os.Getenv("LOG_LEVEL"); v != "" {
 		cfg.LogLevel = v
+	}
+	if v := os.Getenv("GATEWAY_CORS_ORIGINS"); v != "" {
+		parts := strings.Split(v, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				out = append(out, p)
+			}
+		}
+		cfg.Server.CORSOrigins = out
+	}
+	if v := os.Getenv("GATEWAY_DB_PATH"); v != "" {
+		cfg.Server.DBPath = v
+	}
+	if v := os.Getenv("GATEWAY_DB_HARDEN_READONLY_MAIN"); v != "" {
+		b, err := parseBoolLoose(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid GATEWAY_DB_HARDEN_READONLY_MAIN %q: %w", v, err)
+		}
+		cfg.Server.HardenReadOnlyMain = &b
 	}
 	for i := range cfg.Providers {
 		cfg.Providers[i].Authorization = expandEnv(cfg.Providers[i].Authorization)
@@ -617,6 +724,20 @@ func (c Config) Timeout() time.Duration {
 }
 
 var envVar = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
+
+// parseBoolLoose parses a boolean environment value, accepting the common
+// operator spellings that strconv.ParseBool rejects ("yes", "on", "enabled",
+// "no", "off", "disabled"). It returns an error for anything else so a typo is
+// reported instead of silently disabling a security setting.
+func parseBoolLoose(s string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "yes", "on", "enabled", "enable":
+		return true, nil
+	case "no", "off", "disabled", "disable":
+		return false, nil
+	}
+	return strconv.ParseBool(strings.TrimSpace(s))
+}
 
 func expandEnv(s string) string {
 	return envVar.ReplaceAllStringFunc(s, func(m string) string {

@@ -1,6 +1,21 @@
 [server]
 host = "0.0.0.0"
 port = 8080
+# Allowed CORS origins. Empty disables cross-origin access (safe default).
+# Use ["*"] to allow any origin (credentials are disabled in that mode).
+# cors_origins = ["https://app.example.com"]
+
+# SQLite database path. Defaults to "gateway.db". Overridable with
+# GATEWAY_DB_PATH.
+# db_path = "/var/lib/ai-gateway/gateway.db"
+
+# Clear the world-write bit on the main database file when opening a read-only
+# DSN (mode=ro). Off by default: a read-only open must not modify a shared
+# database, which may be intentionally world-writable so other processes can
+# write to it. Enable for defense-in-depth when the database is not shared for
+# writing. Overridable with GATEWAY_DB_HARDEN_READONLY_MAIN (accepts
+# true/false/1/0/yes/no/on/off/enabled/disabled).
+# harden_readonly_main = false
 
 log_level = "info"
 default_model = "gpt-4o-mini"
