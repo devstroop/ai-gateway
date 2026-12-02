@@ -253,10 +253,6 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	reqCtx := r.Context()
 	var cancel context.CancelFunc
-	timeout := cfg.Timeout()
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
 
 	isStream := false
 	var parsed map[string]any
@@ -271,6 +267,16 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				isStream = strings.EqualFold(strings.TrimSpace(val), "true")
 			}
 		}
+	}
+	timeout := cfg.Timeout()
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	if isStream {
+		// Streaming responses get a longer deadline than non-streaming
+		// requests so a stalled or abandoned stream cannot hold resources
+		// indefinitely, while still allowing long-running streams.
+		timeout = timeout * 2
 	}
 	reqCtx, cancel = context.WithTimeout(reqCtx, timeout)
 	if cancel != nil {
