@@ -13,12 +13,16 @@ port = 8080
 # DSN (mode=ro). Off by default: a read-only open must not modify a shared
 # database, which may be intentionally world-writable so other processes can
 # write to it. Enable for defense-in-depth when the database is not shared for
-# writing. Overridable with GATEWAY_DB_HARDEN_READONLY_MAIN (accepts
+# writing. Only the world-write bit is cleared (0666 -> 0664); group write is
+# preserved so group-shared databases keep working. Overridable with
+# GATEWAY_DB_HARDEN_READONLY_MAIN (accepts
 # true/false/1/0/yes/no/on/off/enabled/disabled).
 # harden_readonly_main = false
 
 log_level = "info"
 default_model = "gpt-4o-mini"
+# Upstream request timeout. Streaming requests ("stream": true) get twice this
+# deadline so long-running streams stay usable, but they are still bounded.
 timeout_ms = 30000
 owned_by = "ai-gateway"
 
