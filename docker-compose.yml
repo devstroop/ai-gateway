@@ -1,17 +1,49 @@
+# ⚠️  DEVELOPMENT ONLY — this is NOT a production configuration.
+#
+# This file builds the image from source, mounts the repository read-write,
+# stores the database in the container's ephemeral /tmp, forces debug logging,
+# and disables auto-restart. All gateway data is lost on every container
+# restart.
+#
+# For production use docker-compose.prod.yml instead:
+#   AI_GATEWAY_VERSION=1.2.3 CONFIG_PATH=/path/to/config.toml \
+#     docker compose -f docker-compose.prod.yml up -d
+#
+# See the "Docker" section of README.md for details.
+#
+# This file requires DEV_MODE=1 to be set (fail-fast guard against accidental
+# production use). Example:
+#   DEV_MODE=1 docker compose up --build
+
 services:
   ai-gateway:
-    image: ghcr.io/devstroop/ai-gateway:${AI_GATEWAY_VERSION:-latest}
-    container_name: ai-gateway
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: dev
+    container_name: ai-gateway-dev
     ports:
       - "${PORT:-8080}:8080"
     environment:
-      CONFIG_PATH: /etc/ai-gateway/config.toml
-      GATEWAY_DB_PATH: /data/gateway.db
-      LOG_LEVEL: ${LOG_LEVEL:-info}
+      # GATEWAY_CONFIG_CONTAINER_PATH is the path INSIDE the container. The
+      # repository is mounted at /app, so it must start with /app/.
+      #
+      # Note: this is NOT the same variable as CONFIG_PATH in
+      # docker-compose.prod.yml, which is a path ON THE HOST. Do not copy
+      # values between the two files.
+      CONFIG_PATH: ${GATEWAY_CONFIG_CONTAINER_PATH:-/app/config.example.toml}
+      GATEWAY_DB_PATH: /tmp/gateway.db
+      LOG_LEVEL: debug
+      # Fail-fast guard: DEV_MODE=1 must be set (e.g., DEV_MODE=1 docker compose up --build)
+      DEV_MODE: ${DEV_MODE:?DEV_MODE=1 must be set (e.g., DEV_MODE=1 docker compose up --build)}
     volumes:
-      - ${CONFIG_PATH:-./config.example.toml}:/etc/ai-gateway/config.toml:ro
-      - ai-gateway-data:/data
-    restart: unless-stopped
+      - .:/app
+      - ai-gateway-go-mod-cache:/go/pkg/mod
+      - ai-gateway-go-build-cache:/root/.cache/go-build
+    working_dir: /app
+    command: go run ./cmd/server
+    restart: "no"
 
 volumes:
-  ai-gateway-data:
+  ai-gateway-go-mod-cache:
+  ai-gateway-go-build-cache:
