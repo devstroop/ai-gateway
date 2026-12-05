@@ -224,9 +224,15 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			cfg = *p
 		}
 	}
-	ownedBy := cfg.OwnedBy
-	if ownedBy == "" {
-		ownedBy = "ai-gateway"
+	if h.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "no_storage", "storage unavailable")
+		return
+	}
+	// Get providers from database
+	providers, err := h.Store.GetProvidersAsConfig()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", "Failed to load providers")
+		return
 	}
 	// Listed IDs are the raw provider model names. Chat routing also accepts
 	// configured prefixes (stripped) and ModelMap aliases, so clients may use
@@ -236,7 +242,7 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	{
 		var mu sync.Mutex
 		var wg sync.WaitGroup
-		for _, p := range cfg.EffectiveProviders() {
+		for _, p := range providers {
 			hasCatchAll := false
 			for _, m := range p.Models {
 				if config.ModelID(m) == "*" {
@@ -260,8 +266,9 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	modelProviders := map[string][]string{}
+	modelVendors := map[string]string{}
 	modelOrder := []string{}
-	addModel := func(id, providerID string) {
+	addModel := func(id, providerID, vendor string) {
 		if id == "*" || id == "" {
 			return
 		}
@@ -275,8 +282,14 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		modelProviders[id] = append(modelProviders[id], providerID)
+		if v, ok := modelVendors[id]; !ok || ((v == "" || v == "ai-gateway") && vendor != "") {
+			if vendor == "" {
+				vendor = "ai-gateway"
+			}
+			modelVendors[id] = vendor
+		}
 	}
-	for _, p := range cfg.EffectiveProviders() {
+	for _, p := range providers {
 		if p.APIType != "" && p.APIType != config.ApiTypeChatCompletions && p.APIType != config.ApiTypeSystemone {
 			continue
 		}
@@ -305,13 +318,13 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			models = filtered
 		}
 		for _, m := range models {
-			addModel(config.ModelID(m), p.ID)
+			addModel(config.ModelID(m), p.ID, p.Vendor)
 		}
 	}
 	// Embedding models are advertised as bare ids owned by the gateway.
 	// Providers with "*" or empty model lists contribute no discoverable
 	// entries (they act as catch-alls at request time).
-	for _, p := range cfg.EffectiveProviders() {
+	for _, p := range providers {
 		if p.APIType != config.ApiTypeEmbeddings {
 			continue
 		}
@@ -343,7 +356,7 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			models = filtered
 		}
 		for _, m := range models {
-			addModel(config.ModelID(m), p.ID)
+			addModel(config.ModelID(m), p.ID, p.Vendor)
 		}
 	}
 
@@ -356,7 +369,7 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			providerID := ""
-			for _, p := range cfg.EffectiveProviders() {
+			for _, p := range providers {
 				if p.APIType != "" && p.APIType != config.ApiTypeChatCompletions && p.APIType != config.ApiTypeSystemone {
 					continue
 				}
@@ -371,8 +384,15 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if providerID != "" {
+				vendor := "ai-gateway"
+				for _, p := range providers {
+					if p.ID == providerID && p.Vendor != "" {
+						vendor = p.Vendor
+						break
+					}
+				}
 				for _, m := range customModels {
-					addModel(config.ModelID(m.ID), providerID)
+					addModel(config.ModelID(m.ID), providerID, vendor)
 				}
 			}
 		}
@@ -383,6 +403,10 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		providers := modelProviders[id]
 		if providers == nil {
 			providers = []string{}
+		}
+		ownedBy := modelVendors[id]
+		if ownedBy == "" {
+			ownedBy = "ai-gateway"
 		}
 		entries = append(entries, ModelEntry{
 			ID:        id,

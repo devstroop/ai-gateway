@@ -10,18 +10,20 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/devstroop/ai-gateway/internal/admin"
 	"github.com/devstroop/ai-gateway/internal/config"
 	"github.com/devstroop/ai-gateway/internal/proxy"
 	"github.com/devstroop/ai-gateway/internal/resilience"
 )
 
 type ResponsesBridgeHandler struct {
-	Cfg       config.Config
-	SharedCfg *atomic.Pointer[config.Config]
-	Logger    *slog.Logger
+	Cfg        config.Config
+	SharedCfg  *atomic.Pointer[config.Config]
+	Logger     *slog.Logger
+	AdminStore *admin.Store
 }
 
-func NewResponsesBridgeHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger) *ResponsesBridgeHandler {
+func NewResponsesBridgeHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger, adminStore *admin.Store) *ResponsesBridgeHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -30,7 +32,7 @@ func NewResponsesBridgeHandler(cfg config.Config, sharedCfg *atomic.Pointer[conf
 		c := CloneConfig(cfg)
 		sharedCfg.Store(&c)
 	}
-	return &ResponsesBridgeHandler{Cfg: cfg, SharedCfg: sharedCfg, Logger: logger}
+	return &ResponsesBridgeHandler{Cfg: cfg, SharedCfg: sharedCfg, Logger: logger, AdminStore: adminStore}
 }
 
 func (h *ResponsesBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -67,7 +69,16 @@ func (h *ResponsesBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	provider, ok := selectProvider(cfg, model)
+	if h.AdminStore == nil {
+		writeError(w, http.StatusServiceUnavailable, "no_storage", "storage unavailable")
+		return
+	}
+	dbProviders, err := h.AdminStore.GetProvidersAsConfig()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	provider, ok := selectProvider(dbProviders, model)
 	if !ok {
 		writeError(w, http.StatusNotImplemented, "not_configured", "No chat provider configured")
 		return

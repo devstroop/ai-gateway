@@ -2,12 +2,15 @@ package handlers
 
 import (
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/devstroop/ai-gateway/internal/admin"
 	"github.com/devstroop/ai-gateway/internal/config"
+	"github.com/devstroop/ai-gateway/internal/storage"
 )
 
 func TestChatProxy(t *testing.T) {
@@ -21,17 +24,28 @@ func TestChatProxy(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	cfg := config.Default()
-	cfg.Providers = []config.ProviderConfig{{
+	db, err := storage.OpenWithOptions(":memory:", storage.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	adminStore := admin.NewStore(db)
+	provider := config.ProviderConfig{
 		ID:            "default",
 		Vendor:        "openai",
 		APIType:       config.ApiTypeChatCompletions,
 		Models:        []any{"*"},
 		URL:           upstream.URL,
 		Authorization: "Bearer test",
-	}}
+	}
+	data, _ := provider.MarshalForStorage()
+	if err := adminStore.CreateProvider(provider.ID, string(data)); err != nil {
+		t.Fatal(err)
+	}
 
-	h := NewChatHandler(cfg, nil, nil)
+	cfg := config.Default()
+	h := NewChatHandler(cfg, nil, slog.Default(), adminStore)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o-mini","messages":[]}`))
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)

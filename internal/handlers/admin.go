@@ -3,10 +3,12 @@ package handlers
 import (
 	"context"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -21,54 +23,7 @@ import (
 	"github.com/devstroop/ai-gateway/internal/storage"
 )
 
-func deepCopyValue(v any) any {
-	switch val := v.(type) {
-	case *config.ModelConfig:
-		if val == nil {
-			return nil
-		}
-		cp := *val
-		return &cp
-	case config.ModelConfig:
-		return val
-	case map[string]any:
-		cp := make(map[string]any, len(val))
-		for k, vv := range val {
-			cp[k] = deepCopyValue(vv)
-		}
-		return cp
-	case map[string]string:
-		cp := make(map[string]string, len(val))
-		for k, vv := range val {
-			cp[k] = vv
-		}
-		return cp
-	case []any:
-		cp := make([]any, len(val))
-		for i, vv := range val {
-			cp[i] = deepCopyValue(vv)
-		}
-		return cp
-	case []string:
-		cp := make([]string, len(val))
-		copy(cp, val)
-		return cp
-	default:
-		return val
-	}
-}
-
 func CloneConfig(cfg config.Config) config.Config {
-	providers := make([]config.ProviderConfig, len(cfg.Providers))
-	for i, p := range cfg.Providers {
-		models := make([]any, len(p.Models))
-		for j, m := range p.Models {
-			models[j] = deepCopyValue(m)
-		}
-		p.Models = models
-		providers[i] = p
-	}
-	cfg.Providers = providers
 	keys := make([]config.KeyConfig, len(cfg.Keys))
 	copy(keys, cfg.Keys)
 	cfg.Keys = keys
@@ -92,13 +47,14 @@ type AdminHandlers struct {
 	Runtime   *storage.RuntimeSettings
 	Cfg       config.Config
 	SharedCfg *atomic.Pointer[config.Config]
-	Providers []config.ProviderConfig
+	Logger    *slog.Logger
 	mu        sync.RWMutex
 }
 
-func NewAdminHandlers(store *admin.Store, runtime *storage.RuntimeSettings, cfg config.Config, sharedCfg *atomic.Pointer[config.Config]) *AdminHandlers {
-	providers := make([]config.ProviderConfig, len(cfg.EffectiveProviders()))
-	copy(providers, cfg.EffectiveProviders())
+func NewAdminHandlers(store *admin.Store, runtime *storage.RuntimeSettings, cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger) *AdminHandlers {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	if sharedCfg == nil {
 		sharedCfg = new(atomic.Pointer[config.Config])
 	}
@@ -106,7 +62,7 @@ func NewAdminHandlers(store *admin.Store, runtime *storage.RuntimeSettings, cfg 
 		c := CloneConfig(cfg)
 		sharedCfg.Store(&c)
 	}
-	return &AdminHandlers{Store: store, Runtime: runtime, Cfg: cfg, SharedCfg: sharedCfg, Providers: providers}
+	return &AdminHandlers{Store: store, Runtime: runtime, Cfg: cfg, SharedCfg: sharedCfg, Logger: logger}
 }
 
 func (h *AdminHandlers) Login(w http.ResponseWriter, r *http.Request) {
@@ -334,18 +290,25 @@ func (h *AdminHandlers) GetConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only GET is supported")
 		return
 	}
+	if h.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "no_storage", "storage unavailable")
+		return
+	}
 	if !requireAdmin(h.Store, w, r) {
 		return
 	}
 	h.mu.RLock()
 	defaultModel := h.Cfg.DefaultModel
 	timeoutMs := h.Cfg.TimeoutMs
-	ownedBy := h.Cfg.OwnedBy
-	providers := make([]config.ProviderConfig, len(h.Providers))
-	copy(providers, h.Providers)
 	h.mu.RUnlock()
-	out := make([]map[string]any, 0, len(providers))
-	for _, p := range providers {
+
+	dbProviders, err := h.Store.GetProvidersAsConfig()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	out := make([]map[string]any, 0, len(dbProviders))
+	for _, p := range dbProviders {
 		name := p.Name
 		if name == "" {
 			name = p.ID
@@ -365,7 +328,6 @@ func (h *AdminHandlers) GetConfig(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"default_model": defaultModel,
 		"timeout_ms":    timeoutMs,
-		"owned_by":      ownedBy,
 		"providers":     out,
 	})
 }
@@ -484,38 +446,41 @@ func (h *AdminHandlers) CreateModel(w http.ResponseWriter, r *http.Request) {
 	}
 	// Best-effort: fetch upstream metadata if name not provided.
 	if model.Name == "" {
-		h.mu.RLock()
-		var prov config.ProviderConfig
-		found := false
-		for i := range h.Providers {
-			p := h.Providers[i]
-			for _, m := range p.Models {
-				if config.ModelID(m) == "*" {
-					prov = p
-					found = true
+		dbProviders, err := h.Store.GetProvidersAsConfig()
+		if err != nil {
+			if h.Logger != nil {
+				h.Logger.Warn("failed to list providers for metadata fetch", "error", err)
+			}
+		} else {
+			var prov config.ProviderConfig
+			found := false
+			for _, p := range dbProviders {
+				for _, m := range p.Models {
+					if config.ModelID(m) == "*" {
+						prov = p
+						found = true
+						break
+					}
+				}
+				if found {
 					break
 				}
 			}
 			if found {
-				break
-			}
-		}
-		// No fallback: only fetch from a catch-all provider.
-		h.mu.RUnlock()
-		if found {
-			if meta, ok := fetchUpstreamModelMeta(r.Context(), prov, req.ID); ok {
-				if model.Name == "" {
-					model.Name = meta.Name
-				}
-				if model.Family == "" {
-					model.Family = meta.Family
-				}
-				// (upstream metadata does not provide api_type or url)
-				if model.ContextWindow == 0 {
-					model.ContextWindow = meta.ContextWindow
-				}
-				if model.MaxTokens == 0 {
-					model.MaxTokens = meta.MaxTokens
+				if meta, ok := fetchUpstreamModelMeta(r.Context(), prov, req.ID); ok {
+					if model.Name == "" {
+						model.Name = meta.Name
+					}
+					if model.Family == "" {
+						model.Family = meta.Family
+					}
+					// (upstream metadata does not provide api_type or url)
+					if model.ContextWindow == 0 {
+						model.ContextWindow = meta.ContextWindow
+					}
+					if model.MaxTokens == 0 {
+						model.MaxTokens = meta.MaxTokens
+					}
 				}
 			}
 		}
@@ -665,25 +630,33 @@ func (h *AdminHandlers) ListProviders(w http.ResponseWriter, r *http.Request) {
 	if !requireAdmin(h.Store, w, r) {
 		return
 	}
-	h.mu.RLock()
-	providers := make([]config.ProviderConfig, len(h.Providers))
-	copy(providers, h.Providers)
-	h.mu.RUnlock()
-	out := make([]map[string]any, 0, len(providers))
-	for _, p := range providers {
-		name := p.Name
+	dbProviders, err := h.Store.ListProviders()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	out := make([]map[string]any, 0, len(dbProviders))
+	for _, p := range dbProviders {
+		var pc config.ProviderConfig
+		if err := json.Unmarshal([]byte(p.Data), &pc); err != nil {
+			continue
+		}
+		if pc.ID == "" {
+			pc.ID = p.ID
+		}
+		name := pc.Name
 		if name == "" {
-			name = p.ID
+			name = pc.ID
 		}
 		out = append(out, map[string]any{
-			"id":                p.ID,
+			"id":                pc.ID,
 			"name":              name,
-			"vendor":            p.Vendor,
-			"api_type":          p.APIType,
-			"models":            config.RedactModels(p.Models),
-			"url":               config.RedactURL(p.URL),
-			"proxy":             config.RedactURL(p.Proxy),
-			"has_authorization": p.Authorization != "",
+			"vendor":            pc.Vendor,
+			"api_type":          pc.APIType,
+			"models":            config.RedactModels(pc.Models),
+			"url":               config.RedactURL(pc.URL),
+			"proxy":             config.RedactURL(pc.Proxy),
+			"has_authorization": pc.Authorization != "",
 		})
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -708,11 +681,11 @@ func (h *AdminHandlers) CreateProvider(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "id is required")
 		return
 	}
-	if p.URL != "" && !validateFetchURL(p.URL) {
+	if p.URL != "" && !validateProviderURL(p.URL) {
 		writeError(w, http.StatusBadRequest, "invalid_url", "URL must use http or https with a valid host")
 		return
 	}
-	if p.Proxy != "" && !validateFetchURL(p.Proxy) {
+	if p.Proxy != "" && !validateProviderURL(p.Proxy) {
 		writeError(w, http.StatusBadRequest, "invalid_proxy", "Proxy must use http or https with a valid host")
 		return
 	}
@@ -720,36 +693,68 @@ func (h *AdminHandlers) CreateProvider(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_model_url", "Model URL must use http or https with a valid host")
 		return
 	}
-	h.mu.Lock()
-	for _, existing := range h.Providers {
-		if existing.ID == p.ID {
-			h.mu.Unlock()
-			writeError(w, http.StatusConflict, "conflict", "provider id already exists")
+	if p.ID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_provider", "id is required")
+		return
+	}
+	if p.URL == "" {
+		writeError(w, http.StatusBadRequest, "invalid_provider", "url is required")
+		return
+	}
+	if p.APIType != "" {
+		switch p.APIType {
+		case config.ApiTypeChatCompletions, config.ApiTypeMessages, config.ApiTypeResponses, config.ApiTypeSystemone, config.ApiTypeEmbeddings, config.ApiTypeModerations:
+		default:
+			writeError(w, http.StatusBadRequest, "invalid_provider", "unknown api_type")
 			return
 		}
 	}
-	for _, existing := range h.Cfg.Providers {
-		if existing.ID == p.ID {
-			h.mu.Unlock()
-			writeError(w, http.StatusConflict, "conflict", "provider id already exists")
-			return
-		}
+	// Duplicate check.
+	if _, found, err := h.Store.GetProvider(p.ID); err == nil && found {
+		writeError(w, http.StatusConflict, "conflict", "provider id already exists")
+		return
 	}
-	tmpCfg := config.Config{Providers: append([]config.ProviderConfig{}, h.Cfg.Providers...), TimeoutMs: 30000, Server: config.ServerConfig{Host: "localhost", Port: 8080}}
-	tmpCfg.Providers = append(tmpCfg.Providers, p)
-	if err := tmpCfg.Validate(); err != nil {
-		h.mu.Unlock()
+	// Cross-provider validation against the current DB provider set.
+	existingProviders, err := h.Store.GetProvidersAsConfig()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	candidateProviders := append([]config.ProviderConfig{}, existingProviders...)
+	candidateProviders = append(candidateProviders, p)
+	if err := config.ValidateProviders(candidateProviders); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_provider", err.Error())
 		return
 	}
-	h.Providers = append(h.Providers, p)
-	h.Cfg.Providers = append(h.Cfg.Providers, p)
+	data, err := p.MarshalForStorage()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to marshal provider")
+		return
+	}
+	if err := h.Store.CreateProvider(p.ID, string(data)); err != nil {
+		// Prefer an existence check over fragile error-string matching.
+		if _, found, gerr := h.Store.GetProvider(p.ID); gerr == nil && found {
+			writeError(w, http.StatusConflict, "conflict", "provider id already exists")
+		} else {
+			lower := strings.ToLower(err.Error())
+			if strings.Contains(lower, "already exists") ||
+				strings.Contains(lower, "unique") ||
+				strings.Contains(lower, "primary key") ||
+				strings.Contains(lower, "constraint") {
+				writeError(w, http.StatusConflict, "conflict", "provider id already exists")
+			} else {
+				writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+			}
+		}
+		return
+	}
+	invalidateUpstreamCache()
+	h.mu.Lock()
 	if h.SharedCfg != nil {
 		c := CloneConfig(h.Cfg)
 		h.SharedCfg.Store(&c)
 	}
 	h.mu.Unlock()
-	invalidateUpstreamCache()
 	h.Store.RecordAudit(actorFromRequest(h.Store, r), "create_provider", p.ID)
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(map[string]any{"id": p.ID})
@@ -782,11 +787,11 @@ func (h *AdminHandlers) UpdateProvider(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON")
 		return
 	}
-	if req.URL != nil && *req.URL != "" && !validateFetchURL(*req.URL) {
+	if req.URL != nil && *req.URL != "" && !validateProviderURL(*req.URL) {
 		writeError(w, http.StatusBadRequest, "invalid_url", "URL must use http or https with a valid host")
 		return
 	}
-	if req.Proxy != nil && *req.Proxy != "" && !validateFetchURL(*req.Proxy) {
+	if req.Proxy != nil && *req.Proxy != "" && !validateProviderURL(*req.Proxy) {
 		writeError(w, http.StatusBadRequest, "invalid_proxy", "Proxy must use http or https with a valid host")
 		return
 	}
@@ -794,27 +799,32 @@ func (h *AdminHandlers) UpdateProvider(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_model_url", "Model URL must use http or https with a valid host")
 		return
 	}
-	p := config.ProviderConfig{ID: id}
-	h.mu.Lock()
-	updated := false
+
+	// Get existing provider from DB
+	existingProvider, found, err := h.Store.GetProvider(id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "not_found", "provider not found")
+		return
+	}
 	var existing config.ProviderConfig
-	var hasExisting bool
-	for _, e := range h.Providers {
-		if e.ID == id {
-			existing = e
-			hasExisting = true
-			break
-		}
+	if err := json.Unmarshal([]byte(existingProvider.Data), &existing); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to parse existing provider")
+		return
 	}
-	if hasExisting {
-		p.Name = existing.Name
-		p.Vendor = existing.Vendor
-		p.APIType = existing.APIType
-		p.Models = existing.Models
-		p.URL = existing.URL
-		p.Proxy = existing.Proxy
-		p.Authorization = existing.Authorization
-	}
+
+	p := config.ProviderConfig{ID: id}
+	p.Name = existing.Name
+	p.Vendor = existing.Vendor
+	p.APIType = existing.APIType
+	p.Models = existing.Models
+	p.URL = existing.URL
+	p.Proxy = existing.Proxy
+	p.Authorization = existing.Authorization
+
 	if req.Name != "" {
 		p.Name = req.Name
 	}
@@ -836,58 +846,52 @@ func (h *AdminHandlers) UpdateProvider(w http.ResponseWriter, r *http.Request) {
 	if req.Authorization != nil {
 		p.Authorization = *req.Authorization
 	}
-	// Validate resulting config.
-	tmpCfg := config.Config{Providers: []config.ProviderConfig{}, TimeoutMs: 30000, Server: config.ServerConfig{Host: "localhost", Port: 8080}}
-	tmpCfg.Providers = append([]config.ProviderConfig{}, h.Cfg.Providers...)
+
+	if p.URL != "" && !validateProviderURL(p.URL) {
+		writeError(w, http.StatusBadRequest, "invalid_url", "URL must use http or https with a valid host")
+		return
+	}
+	existingProviders, err := h.Store.GetProvidersAsConfig()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	candidateProviders := append([]config.ProviderConfig{}, existingProviders...)
 	foundTmp := false
-	for i, cp := range tmpCfg.Providers {
+	for i, cp := range candidateProviders {
 		if cp.ID == id {
-			tmpCfg.Providers[i] = p
+			candidateProviders[i] = p
 			foundTmp = true
 			break
 		}
 	}
 	if !foundTmp {
-		tmpCfg.Providers = append(tmpCfg.Providers, p)
+		candidateProviders = append(candidateProviders, p)
 	}
-	if err := tmpCfg.Validate(); err != nil {
-		h.mu.Unlock()
+	if err := config.ValidateProviders(candidateProviders); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_provider", err.Error())
 		return
 	}
-	for i, existing := range h.Providers {
-		if existing.ID == id {
-			if req.Authorization == nil {
-				p.Authorization = existing.Authorization
-			} else {
-				p.Authorization = *req.Authorization
-			}
-			h.Providers[i] = p
-			found := false
-			for j, cp := range h.Cfg.Providers {
-				if cp.ID == id {
-					h.Cfg.Providers[j] = p
-					found = true
-					break
-				}
-			}
-			if !found {
-				h.Cfg.Providers = append(h.Cfg.Providers, p)
-			}
-			if h.SharedCfg != nil {
-				c := CloneConfig(h.Cfg)
-				h.SharedCfg.Store(&c)
-			}
-			updated = true
-			break
-		}
+	data, err := p.MarshalForStorage()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to marshal provider")
+		return
 	}
-	h.mu.Unlock()
-	if !updated {
-		writeError(w, http.StatusNotFound, "not_found", "provider not found")
+	if err := h.Store.UpdateProvider(id, string(data)); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "not_found", "provider not found")
+		} else {
+			writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		}
 		return
 	}
 	invalidateUpstreamCache()
+	h.mu.Lock()
+	if h.SharedCfg != nil {
+		c := CloneConfig(h.Cfg)
+		h.SharedCfg.Store(&c)
+	}
+	h.mu.Unlock()
 	h.Store.RecordAudit(actorFromRequest(h.Store, r), "update_provider", id)
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]any{"id": p.ID})
@@ -906,31 +910,21 @@ func (h *AdminHandlers) DeleteProvider(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "id is required")
 		return
 	}
-	h.mu.Lock()
-	deleted := false
-	for i, existing := range h.Providers {
-		if existing.ID == id {
-			h.Providers = append(h.Providers[:i], h.Providers[i+1:]...)
-			for j, cp := range h.Cfg.Providers {
-				if cp.ID == id {
-					h.Cfg.Providers = append(h.Cfg.Providers[:j], h.Cfg.Providers[j+1:]...)
-					break
-				}
-			}
-			if h.SharedCfg != nil {
-				c := CloneConfig(h.Cfg)
-				h.SharedCfg.Store(&c)
-			}
-			deleted = true
-			break
+	if err := h.Store.DeleteProvider(id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "not_found", "provider not found")
+		} else {
+			writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
 		}
-	}
-	h.mu.Unlock()
-	if !deleted {
-		writeError(w, http.StatusNotFound, "not_found", "provider not found")
 		return
 	}
 	invalidateUpstreamCache()
+	h.mu.Lock()
+	if h.SharedCfg != nil {
+		c := CloneConfig(h.Cfg)
+		h.SharedCfg.Store(&c)
+	}
+	h.mu.Unlock()
 	h.Store.RecordAudit(actorFromRequest(h.Store, r), "delete_provider", id)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1217,6 +1211,23 @@ func validateModelURLs(models []any) bool {
 		if u != "" && !validateFetchURL(u) {
 			return false
 		}
+	}
+	return true
+}
+
+func validateProviderURL(raw string) bool {
+	u, err := url.ParseRequestURI(strings.TrimSpace(raw))
+	if err != nil || u == nil {
+		return false
+	}
+	if u.User != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if u.Host == "" {
+		return false
 	}
 	return true
 }

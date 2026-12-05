@@ -11,18 +11,20 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/devstroop/ai-gateway/internal/admin"
 	"github.com/devstroop/ai-gateway/internal/config"
 	"github.com/devstroop/ai-gateway/internal/proxy"
 	"github.com/devstroop/ai-gateway/internal/resilience"
 )
 
 type EmbeddingsHandler struct {
-	Cfg       config.Config
-	SharedCfg *atomic.Pointer[config.Config]
-	Logger    *slog.Logger
+	Cfg        config.Config
+	SharedCfg  *atomic.Pointer[config.Config]
+	Logger     *slog.Logger
+	AdminStore *admin.Store
 }
 
-func NewEmbeddingsHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger) *EmbeddingsHandler {
+func NewEmbeddingsHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger, adminStore *admin.Store) *EmbeddingsHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -31,7 +33,7 @@ func NewEmbeddingsHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Co
 		c := CloneConfig(cfg)
 		sharedCfg.Store(&c)
 	}
-	return &EmbeddingsHandler{Cfg: cfg, SharedCfg: sharedCfg, Logger: logger}
+	return &EmbeddingsHandler{Cfg: cfg, SharedCfg: sharedCfg, Logger: logger, AdminStore: adminStore}
 }
 
 func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -63,7 +65,15 @@ func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	providers := cfg.EffectiveProviders()
+	if h.AdminStore == nil {
+		writeError(w, http.StatusServiceUnavailable, "no_storage", "storage unavailable")
+		return
+	}
+	providers, err := h.AdminStore.GetProvidersAsConfig()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", "Failed to load providers")
+		return
+	}
 	var embeddings []config.ProviderConfig
 	for _, p := range providers {
 		if p.APIType == config.ApiTypeEmbeddings {

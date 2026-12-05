@@ -21,7 +21,7 @@ import { fetchAdminSession } from '../lib/auth'
 
 type Provider = { id: string; name?: string; vendor: string; api_type: string; models: any[]; url: string; proxy?: string; has_authorization?: boolean }
 
-const emptyForm = { id: '', vendor: 'reflection', api_type: 'chat-completions', url: '', proxy: '', authorization: '', models: '[\n  "*"\n]' }
+const emptyForm = { id: '', vendor: 'openai', api_type: 'chat-completions', url: '', proxy: '', authorization: '', models: '[\n  "*"\n]' }
 
 function parseModels(raw: string): any[] | null {
   const trimmed = raw.trim()

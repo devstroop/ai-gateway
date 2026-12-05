@@ -12,21 +12,23 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/devstroop/ai-gateway/internal/admin"
 	"github.com/devstroop/ai-gateway/internal/config"
 	"github.com/devstroop/ai-gateway/internal/proxy"
 	"github.com/devstroop/ai-gateway/internal/resilience"
 )
 
 type PassthroughHandler struct {
-	Cfg       config.Config
-	SharedCfg *atomic.Pointer[config.Config]
-	Logger    *slog.Logger
-	Client    *http.Client
-	Path      string
-	Allowed   []config.ApiType
+	Cfg        config.Config
+	SharedCfg  *atomic.Pointer[config.Config]
+	Logger     *slog.Logger
+	Client     *http.Client
+	Path       string
+	Allowed    []config.ApiType
+	AdminStore *admin.Store
 }
 
-func NewPassthroughHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger, path string, allowed []config.ApiType) *PassthroughHandler {
+func NewPassthroughHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger, path string, allowed []config.ApiType, adminStore *admin.Store) *PassthroughHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -38,12 +40,13 @@ func NewPassthroughHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.C
 	// Disable the client-level total timeout; per-request context governs
 	// deadlines so long-running streams are not aborted mid-flight.
 	return &PassthroughHandler{
-		Cfg:       cfg,
-		SharedCfg: sharedCfg,
-		Logger:    logger,
-		Client:    &http.Client{Timeout: 0},
-		Path:      path,
-		Allowed:   allowed,
+		Cfg:        cfg,
+		SharedCfg:  sharedCfg,
+		Logger:     logger,
+		Client:     &http.Client{Timeout: 0},
+		Path:       path,
+		Allowed:    allowed,
+		AdminStore: adminStore,
 	}
 }
 
@@ -123,7 +126,16 @@ func (h *PassthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		routeModel = m
 	}
 
-	provider, ok := selectProviderForAPI(cfg, routeModel, h.Allowed)
+	if h.AdminStore == nil {
+		writeError(w, http.StatusServiceUnavailable, "no_storage", "storage unavailable")
+		return
+	}
+	dbProviders, err := h.AdminStore.GetProvidersAsConfig()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	provider, ok := selectProviderForAPI(dbProviders, routeModel, h.Allowed)
 	if !ok {
 		writeError(w, http.StatusNotImplemented, "not_configured", "No provider configured")
 		return
@@ -401,8 +413,7 @@ func (h *PassthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func selectProviderForAPI(cfg config.Config, model string, allowed []config.ApiType) (config.ProviderConfig, bool) {
-	providers := cfg.EffectiveProviders()
+func selectProviderForAPI(providers []config.ProviderConfig, model string, allowed []config.ApiType) (config.ProviderConfig, bool) {
 	if len(providers) == 0 {
 		return config.ProviderConfig{}, false
 	}
