@@ -56,6 +56,7 @@ type ProviderConfig struct {
 	URL           string  `toml:"url" json:"url"`
 	Authorization string  `toml:"authorization" json:"authorization"`
 	Proxy         string  `toml:"proxy" json:"proxy"`
+
 }
 
 // ModelConfig describes a single model entry for a provider. It may be
@@ -409,7 +410,7 @@ func (c Config) EffectiveProviders() []ProviderConfig {
 // that supplied an explicit config.
 //
 // The returned warnings describe environment values that were ignored. They
-// are returned rather than logged so this package stays free of a logger
+// are returned rather than logged so this package stays independent of a logger
 // dependency and the caller can route them through its own handler (server.New
 // logs them with the configured logger).
 //
