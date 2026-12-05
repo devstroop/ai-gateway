@@ -228,6 +228,16 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if ownedBy == "" {
 		ownedBy = "ai-gateway"
 	}
+	if h.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "no_storage", "storage unavailable")
+		return
+	}
+	// Get providers from database
+	providers, err := h.Store.GetProvidersAsConfig()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", "Failed to load providers")
+		return
+	}
 	// Listed IDs are the raw provider model names. Chat routing also accepts
 	// configured prefixes (stripped) and ModelMap aliases, so clients may use
 	// either the advertised ID or an alias.
@@ -236,7 +246,7 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	{
 		var mu sync.Mutex
 		var wg sync.WaitGroup
-		for _, p := range cfg.EffectiveProviders() {
+		for _, p := range providers {
 			hasCatchAll := false
 			for _, m := range p.Models {
 				if config.ModelID(m) == "*" {
@@ -276,7 +286,7 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		modelProviders[id] = append(modelProviders[id], providerID)
 	}
-	for _, p := range cfg.EffectiveProviders() {
+	for _, p := range providers {
 		if p.APIType != "" && p.APIType != config.ApiTypeChatCompletions && p.APIType != config.ApiTypeSystemone {
 			continue
 		}
@@ -311,7 +321,7 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Embedding models are advertised as bare ids owned by the gateway.
 	// Providers with "*" or empty model lists contribute no discoverable
 	// entries (they act as catch-alls at request time).
-	for _, p := range cfg.EffectiveProviders() {
+	for _, p := range providers {
 		if p.APIType != config.ApiTypeEmbeddings {
 			continue
 		}
@@ -356,7 +366,7 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			providerID := ""
-			for _, p := range cfg.EffectiveProviders() {
+			for _, p := range providers {
 				if p.APIType != "" && p.APIType != config.ApiTypeChatCompletions && p.APIType != config.ApiTypeSystemone {
 					continue
 				}
