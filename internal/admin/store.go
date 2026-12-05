@@ -5,13 +5,19 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
 
+	"golang.org/x/sync/singleflight"
+
+	"github.com/devstroop/ai-gateway/internal/config"
 	"github.com/devstroop/ai-gateway/internal/storage"
 )
 
@@ -57,17 +63,34 @@ type AuditEntry struct {
 var ErrSetupComplete = errors.New("setup already completed")
 
 type Store struct {
-	db       *storage.DB
-	mu       sync.RWMutex
-	setupMu  sync.Mutex
-	sessions map[string]*Session
-	logs     []LogEntry
-	usage    map[string]int
-	audit    []AuditEntry
+	db                 *storage.DB
+	logger             *slog.Logger
+	mu                 sync.RWMutex
+	setupMu            sync.Mutex
+	sessions           map[string]*Session
+	logs               []LogEntry
+	usage              map[string]int
+	audit              []AuditEntry
+	providersCache     []config.ProviderConfig
+	providersCached    bool
+	providersCacheGen  uint64
+	providersCachedGen uint64
+	providersSF        singleflight.Group
 }
 
-func NewStore(db *storage.DB) *Store {
-	return &Store{db: db, sessions: map[string]*Session{}, usage: map[string]int{}, logs: make([]LogEntry, 0, 200), audit: make([]AuditEntry, 0, 200)}
+func NewStore(db *storage.DB, logger ...*slog.Logger) *Store {
+	lg := slog.Default()
+	if len(logger) > 0 && logger[0] != nil {
+		lg = logger[0]
+	}
+	return &Store{db: db, logger: lg, sessions: map[string]*Session{}, usage: map[string]int{}, logs: make([]LogEntry, 0, 200), audit: make([]AuditEntry, 0, 200)}
+}
+
+func (s *Store) Logger() *slog.Logger {
+	if s == nil || s.logger == nil {
+		return slog.Default()
+	}
+	return s.logger
 }
 
 func (s *Store) Authenticate(username, password string) (User, bool) {
@@ -315,6 +338,208 @@ func (s *Store) DeleteCustomModel(id string) error {
 		return err
 	}
 	return nil
+}
+
+func (s *Store) ListProviders() ([]storage.AdminProvider, error) {
+	if s.db == nil {
+		return nil, errors.New("no db")
+	}
+	return s.db.ListAdminProviders()
+}
+
+func (s *Store) GetProvider(id string) (storage.AdminProvider, bool, error) {
+	if s.db == nil {
+		return storage.AdminProvider{}, false, errors.New("no db")
+	}
+	return s.db.GetAdminProvider(id)
+}
+
+func (s *Store) CreateProvider(id, data string) error {
+	if s.db == nil {
+		return errors.New("no db")
+	}
+	if id == "" {
+		return errors.New("provider id required")
+	}
+	if _, ok, err := s.db.GetAdminProvider(id); err != nil {
+		return err
+	} else if ok {
+		return errors.New("provider already exists")
+	}
+	if err := s.db.CreateAdminProvider(id, data); err != nil {
+		return err
+	}
+	s.InvalidateProvidersCache()
+	return nil
+}
+
+func (s *Store) UpdateProvider(id, data string) error {
+	if s.db == nil {
+		return errors.New("no db")
+	}
+	if err := s.db.UpdateAdminProvider(id, data); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("provider not found")
+		}
+		return err
+	}
+	s.InvalidateProvidersCache()
+	return nil
+}
+
+func (s *Store) DeleteProvider(id string) error {
+	if s.db == nil {
+		return errors.New("no db")
+	}
+	if err := s.db.DeleteAdminProvider(id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("provider not found")
+		}
+		return err
+	}
+	s.InvalidateProvidersCache()
+	return nil
+}
+
+func (s *Store) SeedProvidersFromConfig(providers []config.ProviderConfig) error {
+	if s.db == nil {
+		return errors.New("no db")
+	}
+	count, err := s.db.AdminProviderCount()
+	if err != nil {
+		return err
+	}
+	if count > 0 {
+		// Already seeded, skip
+		return nil
+	}
+	for _, p := range providers {
+		data, err := p.MarshalForStorage()
+		if err != nil {
+			return err
+		}
+		if err := s.db.CreateAdminProvider(p.ID, string(data)); err != nil {
+			return err
+		}
+	}
+	s.InvalidateProvidersCache()
+	return nil
+}
+
+func (s *Store) GetProvidersAsConfig() ([]config.ProviderConfig, error) {
+	for attempt := 0; attempt < 3; attempt++ {
+		s.mu.RLock()
+		gen := s.providersCacheGen
+		if s.providersCached && s.providersCachedGen == gen {
+			out := make([]config.ProviderConfig, len(s.providersCache))
+			copy(out, s.providersCache)
+			s.mu.RUnlock()
+			return out, nil
+		}
+		s.mu.RUnlock()
+
+		v, err, _ := s.providersSF.Do(fmt.Sprintf("providers:%d", gen), func() (interface{}, error) {
+			s.mu.RLock()
+			if s.providersCached && s.providersCachedGen == s.providersCacheGen {
+				out := make([]config.ProviderConfig, len(s.providersCache))
+				copy(out, s.providersCache)
+				s.mu.RUnlock()
+				return out, nil
+			}
+			startGen := gen
+			s.mu.RUnlock()
+
+			if s.db == nil {
+				return nil, errors.New("no db")
+			}
+			dbProviders, err := s.db.ListAdminProviders()
+			if err != nil {
+				s.mu.RLock()
+				if s.providersCached && s.providersCachedGen == s.providersCacheGen {
+					out := make([]config.ProviderConfig, len(s.providersCache))
+					copy(out, s.providersCache)
+					s.mu.RUnlock()
+					return out, nil
+				}
+				s.mu.RUnlock()
+				return nil, err
+			}
+			out := make([]config.ProviderConfig, 0, len(dbProviders))
+			for _, p := range dbProviders {
+				var pc config.ProviderConfig
+				if err := json.Unmarshal([]byte(p.Data), &pc); err != nil {
+					s.Logger().Warn("skipping corrupt provider row", "id", p.ID, "error", err)
+					continue
+				}
+				if pc.ID == "" {
+					pc.ID = p.ID
+				}
+				out = append(out, pc)
+			}
+			s.mu.Lock()
+			if s.providersCacheGen == startGen {
+				s.providersCache = out
+				s.providersCached = true
+				s.providersCachedGen = startGen
+			}
+			s.mu.Unlock()
+
+			res := make([]config.ProviderConfig, len(out))
+			copy(res, out)
+			return res, nil
+		})
+		if err != nil {
+			s.mu.RLock()
+			if s.providersCached && s.providersCachedGen == s.providersCacheGen {
+				out := make([]config.ProviderConfig, len(s.providersCache))
+				copy(out, s.providersCache)
+				s.mu.RUnlock()
+				return out, nil
+			}
+			s.mu.RUnlock()
+			return nil, err
+		}
+		// If invalidated during fetch, retry with the new generation.
+		s.mu.RLock()
+		currentGen := s.providersCacheGen
+		s.mu.RUnlock()
+		res := v.([]config.ProviderConfig)
+		if currentGen != gen {
+			continue
+		}
+		out := make([]config.ProviderConfig, len(res))
+		copy(out, res)
+		return out, nil
+	}
+	// Final fallback: fetch directly (uncached).
+	if s.db == nil {
+		return nil, errors.New("no db")
+	}
+	dbProviders, err := s.db.ListAdminProviders()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]config.ProviderConfig, 0, len(dbProviders))
+	for _, p := range dbProviders {
+		var pc config.ProviderConfig
+		if err := json.Unmarshal([]byte(p.Data), &pc); err != nil {
+			s.Logger().Warn("skipping corrupt provider row", "id", p.ID, "error", err)
+			continue
+		}
+		if pc.ID == "" {
+			pc.ID = p.ID
+		}
+		out = append(out, pc)
+	}
+	return out, nil
+}
+
+func (s *Store) InvalidateProvidersCache() {
+	s.mu.Lock()
+	s.providersCacheGen++
+	s.providersCached = false
+	s.providersCache = nil
+	s.mu.Unlock()
 }
 
 func (s *Store) ListUsers() []User {
