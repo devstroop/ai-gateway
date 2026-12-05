@@ -9,18 +9,20 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/devstroop/ai-gateway/internal/admin"
 	"github.com/devstroop/ai-gateway/internal/config"
 	"github.com/devstroop/ai-gateway/internal/proxy"
 	"github.com/devstroop/ai-gateway/internal/resilience"
 )
 
 type MessagesBridgeHandler struct {
-	Cfg       config.Config
-	SharedCfg *atomic.Pointer[config.Config]
-	Logger    *slog.Logger
+	Cfg        config.Config
+	SharedCfg  *atomic.Pointer[config.Config]
+	Logger     *slog.Logger
+	AdminStore *admin.Store
 }
 
-func NewMessagesBridgeHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger) *MessagesBridgeHandler {
+func NewMessagesBridgeHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger, adminStore *admin.Store) *MessagesBridgeHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -29,7 +31,7 @@ func NewMessagesBridgeHandler(cfg config.Config, sharedCfg *atomic.Pointer[confi
 		c := CloneConfig(cfg)
 		sharedCfg.Store(&c)
 	}
-	return &MessagesBridgeHandler{Cfg: cfg, SharedCfg: sharedCfg, Logger: logger}
+	return &MessagesBridgeHandler{Cfg: cfg, SharedCfg: sharedCfg, Logger: logger, AdminStore: adminStore}
 }
 
 type anthropicMessage struct {
@@ -82,8 +84,18 @@ func (h *MessagesBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		req.Model = cfg.DefaultModel
 	}
 
+	if h.AdminStore == nil {
+		writeError(w, http.StatusServiceUnavailable, "no_storage", "storage unavailable")
+		return
+	}
+	dbProviders, err := h.AdminStore.GetProvidersAsConfig()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+
 	// Select a chat-completions provider (bridge path).
-	provider, ok := selectProvider(cfg, req.Model)
+	provider, ok := selectProvider(dbProviders, req.Model)
 	if !ok {
 		writeError(w, http.StatusNotImplemented, "not_configured", "No chat provider configured")
 		return

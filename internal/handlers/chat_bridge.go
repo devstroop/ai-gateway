@@ -10,18 +10,20 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/devstroop/ai-gateway/internal/admin"
 	"github.com/devstroop/ai-gateway/internal/config"
 	"github.com/devstroop/ai-gateway/internal/proxy"
 	"github.com/devstroop/ai-gateway/internal/resilience"
 )
 
 type ChatBridgeHandler struct {
-	Cfg       config.Config
-	SharedCfg *atomic.Pointer[config.Config]
-	Logger    *slog.Logger
+	Cfg        config.Config
+	SharedCfg  *atomic.Pointer[config.Config]
+	Logger     *slog.Logger
+	AdminStore *admin.Store
 }
 
-func NewChatBridgeHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger) *ChatBridgeHandler {
+func NewChatBridgeHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger, adminStore *admin.Store) *ChatBridgeHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -30,7 +32,7 @@ func NewChatBridgeHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Co
 		c := CloneConfig(cfg)
 		sharedCfg.Store(&c)
 	}
-	return &ChatBridgeHandler{Cfg: cfg, SharedCfg: sharedCfg, Logger: logger}
+	return &ChatBridgeHandler{Cfg: cfg, SharedCfg: sharedCfg, Logger: logger, AdminStore: adminStore}
 }
 
 func (h *ChatBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -67,7 +69,16 @@ func (h *ChatBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	provider, ok := selectProviderForMessages(cfg, model)
+	if h.AdminStore == nil {
+		writeError(w, http.StatusServiceUnavailable, "no_storage", "storage unavailable")
+		return
+	}
+	dbProviders, err := h.AdminStore.GetProvidersAsConfig()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	provider, ok := selectProviderForMessages(dbProviders, model)
 	if !ok {
 		writeError(w, http.StatusNotImplemented, "not_configured", "No messages provider configured")
 		return
@@ -307,8 +318,7 @@ func (h *ChatBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(oaiResp)
 }
 
-func selectProviderForMessages(cfg config.Config, model string) (config.ProviderConfig, bool) {
-	providers := cfg.EffectiveProviders()
+func selectProviderForMessages(providers []config.ProviderConfig, model string) (config.ProviderConfig, bool) {
 	// Prefer an explicit model match.
 	for _, p := range providers {
 		if p.APIType != config.ApiTypeMessages {
