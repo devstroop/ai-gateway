@@ -224,10 +224,6 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			cfg = *p
 		}
 	}
-	ownedBy := cfg.OwnedBy
-	if ownedBy == "" {
-		ownedBy = "ai-gateway"
-	}
 	if h.Store == nil {
 		writeError(w, http.StatusServiceUnavailable, "no_storage", "storage unavailable")
 		return
@@ -270,8 +266,9 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	modelProviders := map[string][]string{}
+	modelVendors := map[string]string{}
 	modelOrder := []string{}
-	addModel := func(id, providerID string) {
+	addModel := func(id, providerID, vendor string) {
 		if id == "*" || id == "" {
 			return
 		}
@@ -285,6 +282,12 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		modelProviders[id] = append(modelProviders[id], providerID)
+		if v, ok := modelVendors[id]; !ok || ((v == "" || v == "ai-gateway") && vendor != "") {
+			if vendor == "" {
+				vendor = "ai-gateway"
+			}
+			modelVendors[id] = vendor
+		}
 	}
 	for _, p := range providers {
 		if p.APIType != "" && p.APIType != config.ApiTypeChatCompletions && p.APIType != config.ApiTypeSystemone {
@@ -315,7 +318,7 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			models = filtered
 		}
 		for _, m := range models {
-			addModel(config.ModelID(m), p.ID)
+			addModel(config.ModelID(m), p.ID, p.Vendor)
 		}
 	}
 	// Embedding models are advertised as bare ids owned by the gateway.
@@ -353,7 +356,7 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			models = filtered
 		}
 		for _, m := range models {
-			addModel(config.ModelID(m), p.ID)
+			addModel(config.ModelID(m), p.ID, p.Vendor)
 		}
 	}
 
@@ -381,8 +384,15 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if providerID != "" {
+				vendor := "ai-gateway"
+				for _, p := range providers {
+					if p.ID == providerID && p.Vendor != "" {
+						vendor = p.Vendor
+						break
+					}
+				}
 				for _, m := range customModels {
-					addModel(config.ModelID(m.ID), providerID)
+					addModel(config.ModelID(m.ID), providerID, vendor)
 				}
 			}
 		}
@@ -393,6 +403,10 @@ func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		providers := modelProviders[id]
 		if providers == nil {
 			providers = []string{}
+		}
+		ownedBy := modelVendors[id]
+		if ownedBy == "" {
+			ownedBy = "ai-gateway"
 		}
 		entries = append(entries, ModelEntry{
 			ID:        id,
