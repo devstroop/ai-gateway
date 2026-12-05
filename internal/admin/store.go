@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -476,6 +477,7 @@ func (s *Store) GetProvidersAsConfig() ([]config.ProviderConfig, error) {
 				}
 				out = append(out, pc)
 			}
+			sort.SliceStable(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 			s.mu.Lock()
 			if s.providersCacheGen == startGen {
 				s.providersCache = out
@@ -531,6 +533,7 @@ func (s *Store) GetProvidersAsConfig() ([]config.ProviderConfig, error) {
 		}
 		out = append(out, pc)
 	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
 }
 
