@@ -246,6 +246,8 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Inbound transform: normalize reasoning, inject defaults, strip requested fields.
+
 	target := upstreamURL
 	if r.URL.RawQuery != "" {
 		target += "?" + r.URL.RawQuery
@@ -405,6 +407,7 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusRequestEntityTooLarge, "response_too_large", "Upstream response too large")
 			return
 		}
+		// (Transforms not applied; see internal/llm.)
 		respConnVals := connectionHeaderValues(resp.Header)
 		for k, vals := range resp.Header {
 			if isHopByHopHeader(k, respConnVals) {
