@@ -5,8 +5,16 @@ port = 8080
 # Use ["*"] to allow any origin (credentials are disabled in that mode).
 # cors_origins = ["https://app.example.com"]
 
+# Database driver: "sqlite" (default) or "postgres".
+# db_driver = "sqlite"
+
+# Database connection string. For sqlite, a file path or "file:" DSN; for
+# postgres, a "postgres://" URL. When empty, db_path is used for sqlite.
+# Overridable with GATEWAY_DATABASE_URL.
+# database_url = "postgres://user:pass@localhost:5432/ai_gateway?sslmode=require"
+
 # SQLite database path. Defaults to "gateway.db". Overridable with
-# GATEWAY_DB_PATH.
+# GATEWAY_DB_PATH. Retained for backward compatibility; prefer database_url.
 # db_path = "/var/lib/ai-gateway/gateway.db"
 
 # Clear the world-write bit on the main database file when opening a read-only

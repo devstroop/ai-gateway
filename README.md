@@ -41,7 +41,9 @@ uniformly for every variable in the table below:
 | `PORT` | `server.port` | Must parse as an integer. |
 | `LOG_LEVEL` | `log_level` | `debug`, `info`, `warn`, `error`. |
 | `GATEWAY_CORS_ORIGINS` | `server.cors_origins` | Comma-separated list. |
-| `GATEWAY_DB_PATH` | `server.db_path` | SQLite path or DSN. |
+| `GATEWAY_DB_PATH` | `server.db_path` | SQLite path or DSN (backward compat). |
+| `GATEWAY_DB_DRIVER` | `server.db_driver` | Database driver: `sqlite` (default) or `postgres`. |
+| `GATEWAY_DATABASE_URL` | `server.database_url` | Connection string/URL for the selected driver. |
 | `GATEWAY_DB_HARDEN_READONLY_MAIN` | `server.harden_readonly_main` | See below. |
 | `GATEWAY_TRUST_PROXY` | — | `1`/`true`/`yes` to trust `X-Forwarded-*`. |
 | `STATIC_DIR` | — | Directory of the built SPA bundle. |
@@ -173,7 +175,7 @@ Two compose files are provided:
 | File | Purpose | Image | Database | Config | Restart |
 |------|---------|-------|----------|--------|---------|
 | `docker-compose.yml` | **Development** — builds from source, live-reload, debug logging | built from `Dockerfile` (`dev` target) | Ephemeral (`/tmp/gateway.db`) | `config.example.toml` | `no` |
-| `docker-compose.prod.yml` | **Production** — pre-built image, persistent data | `ghcr.io/devstroop/ai-gateway:<pinned tag>` | Persistent volume (`/data/gateway.db`) | mounted read-only from the host | `unless-stopped` |
+| `docker-compose.prod.yml` | **Production** — pre-built image, PostgreSQL backend | `ghcr.io/devstroop/ai-gateway:<pinned tag>` | Postgres volume (`ai-gateway-postgres-data`) | mounted read-only from the host | `unless-stopped` |
 
 > ⚠️ **The default `docker-compose.yml` is for development only.** It stores the
 > database in the container's ephemeral `/tmp`, mounts your source tree
