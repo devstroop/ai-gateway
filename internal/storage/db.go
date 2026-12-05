@@ -523,6 +523,12 @@ func migrate(db *sql.DB) error {
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_api_keys_hash ON admin_api_keys(key_hash);`,
 		`CREATE TABLE IF NOT EXISTS setup_state (id INTEGER PRIMARY KEY CHECK (id = 1), done INTEGER NOT NULL DEFAULT 0);`,
 		`INSERT OR IGNORE INTO setup_state (id, done) VALUES (1, 0);`,
+		`CREATE TABLE IF NOT EXISTS providers (
+			id TEXT PRIMARY KEY,
+			data TEXT NOT NULL,
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		);`,
 	}
 	for _, s := range stmts {
 		if _, err := tx.Exec(s); err != nil {

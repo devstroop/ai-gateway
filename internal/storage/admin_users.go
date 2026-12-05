@@ -224,3 +224,84 @@ func (db *DB) GetAdminApiKeyByHash(hash string) (AdminApiKey, bool, error) {
 	}
 	return k, true, nil
 }
+
+// AdminProvider represents a provider stored in the database.
+type AdminProvider struct {
+	ID        string `json:"id"`
+	Data      string `json:"-"` // JSON of config.ProviderConfig
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+func (db *DB) ListAdminProviders() ([]AdminProvider, error) {
+	rows, err := db.Query(`SELECT id, data, created_at, updated_at FROM providers ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make([]AdminProvider, 0)
+	for rows.Next() {
+		var p AdminProvider
+		if err := rows.Scan(&p.ID, &p.Data, &p.CreatedAt, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (db *DB) GetAdminProvider(id string) (AdminProvider, bool, error) {
+	row := db.QueryRow(`SELECT id, data, created_at, updated_at FROM providers WHERE id = ?`, id)
+	var p AdminProvider
+	if err := row.Scan(&p.ID, &p.Data, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return AdminProvider{}, false, nil
+		}
+		return AdminProvider{}, false, err
+	}
+	return p, true, nil
+}
+
+func (db *DB) CreateAdminProvider(id, data string) error {
+	_, err := db.Exec(`INSERT INTO providers (id, data, created_at, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`, id, data)
+	return err
+}
+
+func (db *DB) UpdateAdminProvider(id, data string) error {
+	res, err := db.Exec(`UPDATE providers SET data = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, data, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+func (db *DB) DeleteAdminProvider(id string) error {
+	res, err := db.Exec(`DELETE FROM providers WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+func (db *DB) AdminProviderCount() (int, error) {
+	row := db.QueryRow(`SELECT COUNT(*) FROM providers`)
+	var n int
+	if err := row.Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
