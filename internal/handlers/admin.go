@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -726,6 +727,11 @@ func (h *AdminHandlers) CreateProvider(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_provider", err.Error())
 		return
 	}
+	// Non-fatal warning when the new provider claims a model already served by
+	// another provider; selection then resolves by provider ID order.
+	if overlapping := overlappingModelClaims(p, existingProviders); len(overlapping) > 0 && h.Logger != nil {
+		h.Logger.Warn("provider claims models already served by another provider; selection resolves by provider ID order", "provider", p.ID, "models", overlapping)
+	}
 	data, err := p.MarshalForStorage()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to marshal provider")
@@ -871,6 +877,9 @@ func (h *AdminHandlers) UpdateProvider(w http.ResponseWriter, r *http.Request) {
 	if err := config.ValidateProviders(candidateProviders); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_provider", err.Error())
 		return
+	}
+	if overlapping := overlappingModelClaimsExcluding(p, existingProviders, id); len(overlapping) > 0 && h.Logger != nil {
+		h.Logger.Warn("provider claims models already served by another provider; selection resolves by provider ID order", "provider", p.ID, "models", overlapping)
 	}
 	data, err := p.MarshalForStorage()
 	if err != nil {
@@ -1179,6 +1188,74 @@ func isHTTPS(r *http.Request) bool {
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+// overlappingModelClaims returns model IDs in p that are also claimed by another
+// provider in existing.
+func overlappingModelClaims(p config.ProviderConfig, existing []config.ProviderConfig) []string {
+	return overlappingModelClaimsExcluding(p, existing, "")
+}
+
+func overlappingModelClaimsExcluding(p config.ProviderConfig, existing []config.ProviderConfig, excludeID string) []string {
+	claimed := map[string]bool{}
+	existingCatchAll := false
+	for _, ep := range existing {
+		if excludeID != "" && ep.ID == excludeID {
+			continue
+		}
+		for _, m := range ep.Models {
+			id := config.ModelID(m)
+			if id == "*" {
+				existingCatchAll = true
+				continue
+			}
+			if id != "" {
+				claimed[id] = true
+			}
+		}
+	}
+	pHasCatchAll := false
+	for _, m := range p.Models {
+		if config.ModelID(m) == "*" {
+			pHasCatchAll = true
+		}
+	}
+
+	seen := map[string]bool{}
+	var out []string
+	hasOther := false
+	for _, ep := range existing {
+		if excludeID != "" && ep.ID == excludeID {
+			continue
+		}
+		hasOther = true
+		break
+	}
+	// A catch-all overlaps everything; report a single '*' entry.
+	if pHasCatchAll && hasOther {
+		out = append(out, "*")
+		seen["*"] = true
+		return out
+	}
+	for _, m := range p.Models {
+		id := config.ModelID(m)
+		if id == "" || id == "*" {
+			continue
+		}
+		if (claimed[id] || existingCatchAll) && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// sortedProvidersByID returns a stable copy of providers sorted by ID, so
+// duplicate-model tie-breaking is deterministic regardless of caller order.
+func sortedProvidersByID(providers []config.ProviderConfig) []config.ProviderConfig {
+	out := append([]config.ProviderConfig(nil), providers...)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
 }
 
 func validateModelURLs(models []any) bool {
