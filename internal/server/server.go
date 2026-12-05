@@ -53,23 +53,9 @@ func New(cfg config.Config, logger *slog.Logger) (*Server, error) {
 	mux.HandleFunc("/health", health.Health)
 	mux.HandleFunc("/metrics", metrics.Handler())
 
-	hasChatProvider := false
-	for _, p := range cfg.EffectiveProviders() {
-		if p.APIType == "" || p.APIType == config.ApiTypeChatCompletions || p.APIType == config.ApiTypeSystemone {
-			hasChatProvider = true
-			break
-		}
-	}
 	sharedCfg := new(atomic.Pointer[config.Config])
 	c := handlers.CloneConfig(cfg)
 	sharedCfg.Store(&c)
-	var chatHandler http.Handler
-	if hasChatProvider {
-		chatHandler = handlers.NewChatHandler(cfg, sharedCfg, logger)
-	} else {
-		chatHandler = handlers.NewChatBridgeHandler(cfg, sharedCfg, logger)
-	}
-	mux.HandleFunc("/v1/chat/completions", chatHandler.ServeHTTP)
 
 	dbPath := cfg.Server.DBPath
 	if dbPath == "" {
@@ -85,21 +71,43 @@ func New(cfg config.Config, logger *slog.Logger) (*Server, error) {
 		return nil, fmt.Errorf("open storage: %w", err)
 	}
 	if db == nil {
-		// OpenWithOptions never returns (nil, nil), but a nil DB here would
-		// silently disable storage and hand the admin handlers a nil store.
-		// Treat it as a hard failure instead of running degraded.
 		return nil, errors.New("open storage: returned nil database")
 	}
 	readyCheck := func() bool { return db.Ping() == nil }
 	mux.HandleFunc("/ready", health.ReadyHandler(readyCheck))
 	runtimeSettings := storage.NewRuntimeSettings(db)
-	adminStore := admin.NewStore(db)
-	adminHandlers := handlers.NewAdminHandlers(adminStore, runtimeSettings, cfg, sharedCfg)
+	adminStore := admin.NewStore(db, logger)
+	if err := adminStore.SeedProvidersFromConfig(cfg.EffectiveProviders()); err != nil {
+		logger.Warn("failed to seed providers from config", "error", err)
+	}
+	adminHandlers := handlers.NewAdminHandlers(adminStore, runtimeSettings, cfg, sharedCfg, logger)
+
+	chatPassthrough := handlers.NewChatHandler(cfg, sharedCfg, logger, adminStore)
+	chatBridge := handlers.NewChatBridgeHandler(cfg, sharedCfg, logger, adminStore)
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		dbProviders, err := adminStore.GetProvidersAsConfig()
+		hasChatProvider := false
+		if err != nil {
+			logger.Warn("failed to load providers for routing", "error", err)
+		} else {
+			for _, p := range dbProviders {
+				if p.APIType == "" || p.APIType == config.ApiTypeChatCompletions || p.APIType == config.ApiTypeSystemone {
+					hasChatProvider = true
+					break
+				}
+			}
+		}
+		if hasChatProvider {
+			chatPassthrough.ServeHTTP(w, r)
+		} else {
+			chatBridge.ServeHTTP(w, r)
+		}
+	})
 
 	modelsHandler := handlers.NewModelsHandler(cfg, sharedCfg, adminStore, logger)
 	mux.HandleFunc("/v1/models", modelsHandler.ServeHTTP)
 
-	embeddingsHandler := handlers.NewEmbeddingsHandler(cfg, sharedCfg, logger)
+	embeddingsHandler := handlers.NewEmbeddingsHandler(cfg, sharedCfg, logger, adminStore)
 	mux.HandleFunc("/v1/embeddings", embeddingsHandler.ServeHTTP)
 	mux.HandleFunc("/v1/auth/whoami", handlers.Whoami)
 
@@ -277,37 +285,51 @@ func New(cfg config.Config, logger *slog.Logger) (*Server, error) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 	})
 
-	// Prefer a native messages provider; otherwise bridge /v1/messages over a
-	// chat-completions provider.
-	hasMessagesProvider := false
-	for _, p := range cfg.EffectiveProviders() {
-		if p.APIType == config.ApiTypeMessages {
-			hasMessagesProvider = true
-			break
+	// Create both handler variants; select per request based on current DB
+	// providers so providers added via the admin API take effect without restart.
+	messagesPassthrough := handlers.NewPassthroughHandler(cfg, sharedCfg, logger, "/messages", []config.ApiType{config.ApiTypeMessages}, adminStore)
+	messagesBridge := handlers.NewMessagesBridgeHandler(cfg, sharedCfg, logger, adminStore)
+	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		dbProviders, err := adminStore.GetProvidersAsConfig()
+		hasMessagesProvider := false
+		if err != nil {
+			logger.Warn("failed to load providers for routing", "error", err)
+		} else {
+			for _, p := range dbProviders {
+				if p.APIType == config.ApiTypeMessages {
+					hasMessagesProvider = true
+					break
+				}
+			}
 		}
-	}
-	var messagesHandler http.Handler
-	if hasMessagesProvider {
-		messagesHandler = handlers.NewPassthroughHandler(cfg, sharedCfg, logger, "/messages", []config.ApiType{config.ApiTypeMessages})
-	} else {
-		messagesHandler = handlers.NewMessagesBridgeHandler(cfg, sharedCfg, logger)
-	}
-	mux.HandleFunc("/v1/messages", messagesHandler.ServeHTTP)
+		if hasMessagesProvider {
+			messagesPassthrough.ServeHTTP(w, r)
+		} else {
+			messagesBridge.ServeHTTP(w, r)
+		}
+	})
 
-	hasResponsesProvider := false
-	for _, p := range cfg.EffectiveProviders() {
-		if p.APIType == config.ApiTypeResponses {
-			hasResponsesProvider = true
-			break
+	responsesPassthrough := handlers.NewPassthroughHandler(cfg, sharedCfg, logger, "/responses", []config.ApiType{config.ApiTypeResponses}, adminStore)
+	responsesBridge := handlers.NewResponsesBridgeHandler(cfg, sharedCfg, logger, adminStore)
+	mux.HandleFunc("/v1/responses", func(w http.ResponseWriter, r *http.Request) {
+		dbProviders, err := adminStore.GetProvidersAsConfig()
+		hasResponsesProvider := false
+		if err != nil {
+			logger.Warn("failed to load providers for routing", "error", err)
+		} else {
+			for _, p := range dbProviders {
+				if p.APIType == config.ApiTypeResponses {
+					hasResponsesProvider = true
+					break
+				}
+			}
 		}
-	}
-	var responsesHandler http.Handler
-	if hasResponsesProvider {
-		responsesHandler = handlers.NewPassthroughHandler(cfg, sharedCfg, logger, "/responses", []config.ApiType{config.ApiTypeResponses})
-	} else {
-		responsesHandler = handlers.NewResponsesBridgeHandler(cfg, sharedCfg, logger)
-	}
-	mux.HandleFunc("/v1/responses", responsesHandler.ServeHTTP)
+		if hasResponsesProvider {
+			responsesPassthrough.ServeHTTP(w, r)
+		} else {
+			responsesBridge.ServeHTTP(w, r)
+		}
+	})
 
 	if dir := staticDir(); dir != "" {
 		mux.HandleFunc("/", spaHandler(dir).ServeHTTP)
