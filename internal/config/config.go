@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -594,8 +593,6 @@ func (c Config) Timeout() time.Duration {
 	return time.Duration(c.TimeoutMs) * time.Millisecond
 }
 
-var envVar = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
-
 // parseBoolLoose parses a boolean environment value, accepting the common
 // operator spellings that strconv.ParseBool rejects ("yes", "on", "enabled",
 // "no", "off", "disabled"). It returns an error for anything else so a typo is
@@ -608,19 +605,4 @@ func parseBoolLoose(s string) (bool, error) {
 		return false, nil
 	}
 	return strconv.ParseBool(strings.TrimSpace(s))
-}
-
-func expandEnv(s string) string {
-	return envVar.ReplaceAllStringFunc(s, func(m string) string {
-		var key string
-		if strings.HasPrefix(m, "${") {
-			key = m[2 : len(m)-1]
-		} else {
-			key = m[1:]
-		}
-		if v, ok := os.LookupEnv(key); ok {
-			return v
-		}
-		return m
-	})
 }
