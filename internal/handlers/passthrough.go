@@ -413,10 +413,15 @@ func (h *PassthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// selectProviderForAPI returns the provider that owns model among allowed API
+// types. Ties (same model claimed by multiple providers) resolve to the first
+// match after sorting providers by ID; no health/availability fallback across
+// claimants (accepted limitation; monitor provider health).
 func selectProviderForAPI(providers []config.ProviderConfig, model string, allowed []config.ApiType) (config.ProviderConfig, bool) {
 	if len(providers) == 0 {
 		return config.ProviderConfig{}, false
 	}
+	providers = sortedProvidersByID(providers)
 	// filter allowed
 	var candidates []config.ProviderConfig
 	for _, p := range providers {

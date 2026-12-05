@@ -511,10 +511,17 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// selectProvider returns the provider that owns model. When multiple providers
+// claim the same model, the first match in provider order wins. Providers are
+// sorted by ID here (and at the store loading boundary) for determinism.
+// Accepted limitation: there is no health/availability fallback across claimants;
+// if the selected provider is unreachable the request fails. Operators should
+// monitor provider health; retrying across claimants is not implemented.
 func selectProvider(providers []config.ProviderConfig, model string) (config.ProviderConfig, bool) {
 	if len(providers) == 0 {
 		return config.ProviderConfig{}, false
 	}
+	providers = sortedProvidersByID(providers)
 	// Prefer an exact model match over a catch-all wildcard, regardless of
 	// configuration order.
 	isChatLike := func(p config.ProviderConfig) bool {

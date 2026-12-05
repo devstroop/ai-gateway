@@ -318,7 +318,15 @@ func (h *ChatBridgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(oaiResp)
 }
 
+// selectProviderForMessages returns the provider that owns model for bridging.
+// Ties resolve to the first match after sorting providers by ID; there is no
+// health/availability fallback across claimants; accepted limitation, monitor
+// provider health.
 func selectProviderForMessages(providers []config.ProviderConfig, model string) (config.ProviderConfig, bool) {
+	if len(providers) == 0 {
+		return config.ProviderConfig{}, false
+	}
+	providers = sortedProvidersByID(providers)
 	// Prefer an explicit model match.
 	for _, p := range providers {
 		if p.APIType != config.ApiTypeMessages {
