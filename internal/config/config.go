@@ -56,7 +56,6 @@ type ProviderConfig struct {
 	URL           string  `toml:"url" json:"url"`
 	Authorization string  `toml:"authorization" json:"authorization"`
 	Proxy         string  `toml:"proxy" json:"proxy"`
-
 }
 
 // ModelConfig describes a single model entry for a provider. It may be
@@ -216,6 +215,53 @@ func (p ProviderConfig) MarshalJSON() ([]byte, error) {
 		"url":               redactURL(p.URL),
 		"proxy":             redactURL(p.Proxy),
 		"has_authorization": p.Authorization != "",
+	})
+}
+
+// modelConfigStorage is a storage-safe view of ModelConfig that does not apply
+// the redacting MarshalJSON, so authorization and url are preserved verbatim.
+type modelConfigStorage ModelConfig
+
+// MarshalForStorage serializes a ModelConfig including authorization for database storage.
+func (m ModelConfig) MarshalForStorage() ([]byte, error) {
+	return json.Marshal(modelConfigStorage(m))
+}
+
+// storageModels converts provider models into a form that preserves secrets when
+// marshaled, bypassing ModelConfig's redacting MarshalJSON.
+func storageModels(models []any) []any {
+	if models == nil {
+		return []any{}
+	}
+	out := make([]any, 0, len(models))
+	for _, m := range models {
+		switch v := m.(type) {
+		case ModelConfig:
+			out = append(out, modelConfigStorage(v))
+		case *ModelConfig:
+			if v == nil {
+				continue
+			}
+			out = append(out, modelConfigStorage(*v))
+		default:
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// MarshalForStorage serializes the provider config including authorization for database storage.
+// This is used when storing providers in the database where the authorization must be preserved.
+func (p ProviderConfig) MarshalForStorage() ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"id":            p.ID,
+		"name":          p.Name,
+		"vendor":        p.Vendor,
+		"api_type":      p.APIType,
+		"models":        storageModels(p.Models),
+		"url":           p.URL,
+		"proxy":         p.Proxy,
+		"authorization": p.Authorization,
 	})
 }
 
