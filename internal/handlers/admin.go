@@ -76,20 +76,6 @@ func CloneConfig(cfg config.Config) config.Config {
 		copy(mp, cfg.ModelPrefixes)
 		cfg.ModelPrefixes = mp
 	}
-	if cfg.Providers != nil {
-		pps := make([]config.ProviderConfig, len(cfg.Providers))
-		copy(pps, cfg.Providers)
-		for i := range pps {
-			if pps[i].Models != nil {
-				ms := make([]any, len(pps[i].Models))
-				for j, m := range pps[i].Models {
-					ms[j] = deepCopyValue(m)
-				}
-				pps[i].Models = ms
-			}
-		}
-		cfg.Providers = pps
-	}
 	return cfg
 }
 
@@ -351,7 +337,6 @@ func (h *AdminHandlers) GetConfig(w http.ResponseWriter, r *http.Request) {
 	h.mu.RLock()
 	defaultModel := h.Cfg.DefaultModel
 	timeoutMs := h.Cfg.TimeoutMs
-	ownedBy := h.Cfg.OwnedBy
 	h.mu.RUnlock()
 
 	dbProviders, err := h.Store.GetProvidersAsConfig()
@@ -380,7 +365,6 @@ func (h *AdminHandlers) GetConfig(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"default_model": defaultModel,
 		"timeout_ms":    timeoutMs,
-		"owned_by":      ownedBy,
 		"providers":     out,
 	})
 }
@@ -767,7 +751,7 @@ func (h *AdminHandlers) CreateProvider(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "conflict", "provider id already exists")
 		return
 	}
-	// Re-run full config-level validation against the resulting provider set.
+	// Cross-provider validation against the current DB provider set.
 	existingProviders, err := h.Store.GetProvidersAsConfig()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
@@ -775,7 +759,7 @@ func (h *AdminHandlers) CreateProvider(w http.ResponseWriter, r *http.Request) {
 	}
 	candidateProviders := append([]config.ProviderConfig{}, existingProviders...)
 	candidateProviders = append(candidateProviders, p)
-	if err := h.validateProviderSet(candidateProviders); err != nil {
+	if err := config.ValidateProviders(candidateProviders); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_provider", err.Error())
 		return
 	}
@@ -803,9 +787,6 @@ func (h *AdminHandlers) CreateProvider(w http.ResponseWriter, r *http.Request) {
 	}
 	invalidateUpstreamCache()
 	h.mu.Lock()
-	if dbProviders, err := h.Store.GetProvidersAsConfig(); err == nil {
-		h.Cfg.Providers = dbProviders
-	}
 	if h.SharedCfg != nil {
 		c := CloneConfig(h.Cfg)
 		h.SharedCfg.Store(&c)
@@ -907,7 +888,6 @@ func (h *AdminHandlers) UpdateProvider(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_url", "URL must use http or https with a valid host")
 		return
 	}
-	// Re-run full config-level validation against the resulting provider set.
 	existingProviders, err := h.Store.GetProvidersAsConfig()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
@@ -925,7 +905,7 @@ func (h *AdminHandlers) UpdateProvider(w http.ResponseWriter, r *http.Request) {
 	if !foundTmp {
 		candidateProviders = append(candidateProviders, p)
 	}
-	if err := h.validateProviderSet(candidateProviders); err != nil {
+	if err := config.ValidateProviders(candidateProviders); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_provider", err.Error())
 		return
 	}
@@ -944,9 +924,6 @@ func (h *AdminHandlers) UpdateProvider(w http.ResponseWriter, r *http.Request) {
 	}
 	invalidateUpstreamCache()
 	h.mu.Lock()
-	if dbProviders, err := h.Store.GetProvidersAsConfig(); err == nil {
-		h.Cfg.Providers = dbProviders
-	}
 	if h.SharedCfg != nil {
 		c := CloneConfig(h.Cfg)
 		h.SharedCfg.Store(&c)
@@ -980,9 +957,6 @@ func (h *AdminHandlers) DeleteProvider(w http.ResponseWriter, r *http.Request) {
 	}
 	invalidateUpstreamCache()
 	h.mu.Lock()
-	if dbProviders, err := h.Store.GetProvidersAsConfig(); err == nil {
-		h.Cfg.Providers = dbProviders
-	}
 	if h.SharedCfg != nil {
 		c := CloneConfig(h.Cfg)
 		h.SharedCfg.Store(&c)
@@ -1242,11 +1216,6 @@ func isHTTPS(r *http.Request) bool {
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
-}
-
-func (h *AdminHandlers) validateProviderSet(providers []config.ProviderConfig) error {
-	tmpCfg := config.Config{Providers: providers, TimeoutMs: 30000, Server: config.ServerConfig{Host: "localhost", Port: 8080}}
-	return tmpCfg.Validate()
 }
 
 func validateModelURLs(models []any) bool {
