@@ -1,9 +1,8 @@
 # ⚠️  DEVELOPMENT ONLY — this is NOT a production configuration.
 #
 # This file builds the image from source, mounts the repository read-write,
-# stores the database in the container's ephemeral /tmp, forces debug logging,
-# and disables auto-restart. All gateway data is lost on every container
-# restart.
+# stores the database in a persistent volume (survives restarts/rebuilds),
+# forces debug logging, and disables auto-restart.
 #
 # For production use docker-compose.prod.yml instead:
 #   AI_GATEWAY_VERSION=1.2.3 CONFIG_PATH=/path/to/config.toml \
@@ -32,7 +31,7 @@ services:
       # docker-compose.prod.yml, which is a path ON THE HOST. Do not copy
       # values between the two files.
       CONFIG_PATH: ${GATEWAY_CONFIG_CONTAINER_PATH:-/app/config.example.toml}
-      GATEWAY_DB_PATH: /tmp/gateway.db
+      GATEWAY_DB_PATH: /data/gateway.db
       LOG_LEVEL: debug
       # Fail-fast guard: DEV_MODE=1 must be set (e.g., DEV_MODE=1 docker compose up --build)
       DEV_MODE: ${DEV_MODE:?DEV_MODE=1 must be set (e.g., DEV_MODE=1 docker compose up --build)}
@@ -40,6 +39,7 @@ services:
       - .:/app
       - ai-gateway-go-mod-cache:/go/pkg/mod
       - ai-gateway-go-build-cache:/root/.cache/go-build
+      - ai-gateway-dev-data:/data
     working_dir: /app
     command: go run ./cmd/server
     restart: "no"
@@ -47,3 +47,4 @@ services:
 volumes:
   ai-gateway-go-mod-cache:
   ai-gateway-go-build-cache:
+  ai-gateway-dev-data:

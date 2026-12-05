@@ -16,6 +16,8 @@ RUN go mod download
 FROM base AS dev
 WORKDIR /app
 COPY . .
+COPY --from=web-build /web/dist /web/dist
+ENV STATIC_DIR=/web/dist
 ENV CONFIG_PATH=/app/config.example.toml
 ENV GATEWAY_DB_PATH=/tmp/gateway.db
 EXPOSE 8080
