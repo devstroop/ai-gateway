@@ -23,43 +23,6 @@ import (
 	"github.com/devstroop/ai-gateway/internal/storage"
 )
 
-func deepCopyValue(v any) any {
-	switch val := v.(type) {
-	case *config.ModelConfig:
-		if val == nil {
-			return nil
-		}
-		cp := *val
-		return &cp
-	case config.ModelConfig:
-		return val
-	case map[string]any:
-		cp := make(map[string]any, len(val))
-		for k, vv := range val {
-			cp[k] = deepCopyValue(vv)
-		}
-		return cp
-	case map[string]string:
-		cp := make(map[string]string, len(val))
-		for k, vv := range val {
-			cp[k] = vv
-		}
-		return cp
-	case []any:
-		cp := make([]any, len(val))
-		for i, vv := range val {
-			cp[i] = deepCopyValue(vv)
-		}
-		return cp
-	case []string:
-		cp := make([]string, len(val))
-		copy(cp, val)
-		return cp
-	default:
-		return val
-	}
-}
-
 func CloneConfig(cfg config.Config) config.Config {
 	keys := make([]config.KeyConfig, len(cfg.Keys))
 	copy(keys, cfg.Keys)
