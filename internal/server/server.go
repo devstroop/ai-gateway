@@ -77,9 +77,9 @@ func New(cfg config.Config, logger *slog.Logger) (*Server, error) {
 	mux.HandleFunc("/ready", health.ReadyHandler(readyCheck))
 	runtimeSettings := storage.NewRuntimeSettings(db)
 	adminStore := admin.NewStore(db, logger)
-	if err := adminStore.SeedProvidersFromConfig(cfg.EffectiveProviders()); err != nil {
-		logger.Warn("failed to seed providers from config", "error", err)
-	}
+	// Providers are managed exclusively in the database. Config-file provider
+	// definitions are no longer seeded; use the admin API or a migration to
+	// populate providers.
 	adminHandlers := handlers.NewAdminHandlers(adminStore, runtimeSettings, cfg, sharedCfg, logger)
 
 	chatPassthrough := handlers.NewChatHandler(cfg, sharedCfg, logger, adminStore)

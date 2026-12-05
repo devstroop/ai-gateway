@@ -390,10 +390,8 @@ type Config struct {
 	DefaultModel string `toml:"default_model"`
 	TimeoutMs    int    `toml:"timeout_ms"`
 
-	OwnedBy       string            `toml:"owned_by"`
 	ModelPrefixes []string          `toml:"model_prefixes"`
 	ModelMap      map[string]string `toml:"model_map"`
-	Providers     []ProviderConfig  `toml:"providers"`
 
 	Keys []KeyConfig `toml:"keys"`
 }
@@ -404,39 +402,9 @@ func Default() Config {
 		LogLevel:      "info",
 		DefaultModel:  "default",
 		TimeoutMs:     30000,
-		OwnedBy:       "ai-gateway",
 		ModelMap:      map[string]string{},
 		ModelPrefixes: []string{},
 	}
-}
-
-func (c Config) EffectiveProviders() []ProviderConfig {
-	if len(c.Providers) == 0 {
-		return nil
-	}
-	out := make([]ProviderConfig, len(c.Providers))
-	copy(out, c.Providers)
-	for i := range out {
-		models := make([]any, len(out[i].Models))
-		for j, m := range out[i].Models {
-			mc := ToModelConfig(m)
-			if mc.Name == "" {
-				mc.Name = mc.ID
-			}
-			models[j] = mc
-		}
-		out[i].Models = models
-		if out[i].APIType == "" {
-			out[i].APIType = ApiTypeChatCompletions
-		}
-		if out[i].Vendor == "" {
-			out[i].Vendor = "opencode"
-		}
-		if out[i].Name == "" {
-			out[i].Name = out[i].ID
-		}
-	}
-	return out
 }
 
 // ApplyDBEnvDefaults fills the database settings from the environment when
@@ -525,6 +493,12 @@ func Load(path string) (Config, error) {
 			if _, ok := rawCfg["api_keys"]; ok {
 				fmt.Println("WARN: api_keys is no longer supported; use [[keys]]")
 			}
+			if _, ok := rawCfg["providers"]; ok {
+				fmt.Println("WARN: [[providers]] in config is no longer supported; configure providers via the admin API or database")
+			}
+			if _, ok := rawCfg["owned_by"]; ok {
+				fmt.Println("WARN: owned_by is no longer supported; per-model ownership derives from provider vendor")
+			}
 		}
 		if _, err := toml.Decode(string(raw), &cfg); err != nil {
 			return Config{}, fmt.Errorf("parse config %s: %w", path, err)
@@ -564,48 +538,6 @@ func Load(path string) (Config, error) {
 		}
 		cfg.Server.HardenReadOnlyMain = &b
 	}
-	for i := range cfg.Providers {
-		cfg.Providers[i].Authorization = expandEnv(cfg.Providers[i].Authorization)
-		cfg.Providers[i].URL = expandEnv(cfg.Providers[i].URL)
-		cfg.Providers[i].Proxy = expandEnv(cfg.Providers[i].Proxy)
-		for j := range cfg.Providers[i].Models {
-			switch v := cfg.Providers[i].Models[j].(type) {
-			case string:
-				// leave as-is
-			case ModelConfig:
-				v.URL = expandEnv(v.URL)
-				v.Authorization = expandEnv(v.Authorization)
-				cfg.Providers[i].Models[j] = v
-			case *ModelConfig:
-				if v != nil {
-					cp := *v
-					cp.URL = expandEnv(cp.URL)
-					cp.Authorization = expandEnv(cp.Authorization)
-					cfg.Providers[i].Models[j] = &cp
-				}
-			case map[string]any:
-				cp := make(map[string]any, len(v))
-				for k, val := range v {
-					cp[k] = val
-				}
-				if u, ok := v["url"].(string); ok {
-					cp["url"] = expandEnv(u)
-				}
-				if a, ok := v["authorization"].(string); ok {
-					cp["authorization"] = expandEnv(a)
-				}
-				cfg.Providers[i].Models[j] = cp
-			case map[string]string:
-				if u, ok := v["url"]; ok {
-					v["url"] = expandEnv(u)
-				}
-				if a, ok := v["authorization"]; ok {
-					v["authorization"] = expandEnv(a)
-				}
-				cfg.Providers[i].Models[j] = v
-			}
-		}
-	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -644,132 +576,6 @@ func (c Config) Validate() error {
 		}
 		if k != strings.TrimSpace(k) || v != strings.TrimSpace(v) {
 			return fmt.Errorf("model_map key/value must not have surrounding whitespace")
-		}
-	}
-	seen := map[string]bool{}
-	for i, p := range c.Providers {
-		if p.ID == "" {
-			return fmt.Errorf("providers[%d]: id is required", i)
-		}
-		if seen[p.ID] {
-			return fmt.Errorf("duplicate provider id: %s", p.ID)
-		}
-		seen[p.ID] = true
-		if p.URL == "" {
-			return fmt.Errorf("providers[%d] (%s): url is required", i, p.ID)
-		}
-		u, err := url.ParseRequestURI(p.URL)
-		if err != nil {
-			return fmt.Errorf("providers[%d] (%s): invalid url: %w", i, p.ID, err)
-		}
-		if u.Scheme != "http" && u.Scheme != "https" {
-			return fmt.Errorf("providers[%d] (%s): invalid url scheme: %s", i, p.ID, u.Scheme)
-		}
-		if u.Host == "" {
-			return fmt.Errorf("providers[%d] (%s): invalid url: missing host", i, p.ID)
-		}
-		if p.APIType != "" {
-			switch p.APIType {
-			case ApiTypeChatCompletions, ApiTypeMessages, ApiTypeResponses, ApiTypeSystemone, ApiTypeEmbeddings, ApiTypeModerations:
-			default:
-				return fmt.Errorf("providers[%d] (%s): unknown api_type: %s", i, p.ID, p.APIType)
-			}
-		}
-		apiType := p.APIType
-		if apiType == "" {
-			apiType = ApiTypeChatCompletions
-		}
-		for j, m := range p.Models {
-			if s, ok := m.(string); ok && s != strings.TrimSpace(s) {
-				return fmt.Errorf("providers[%d] (%s): models[%d] must not have surrounding whitespace", i, p.ID, j)
-			}
-			if mp, ok := m.(map[string]any); ok {
-				if id, ok := mp["id"].(string); ok && id != strings.TrimSpace(id) {
-					return fmt.Errorf("providers[%d] (%s): models[%d] must not have surrounding whitespace", i, p.ID, j)
-				}
-			}
-			if ms, ok := m.(map[string]string); ok {
-				if id, ok := ms["id"]; ok && id != strings.TrimSpace(id) {
-					return fmt.Errorf("providers[%d] (%s): models[%d] must not have surrounding whitespace", i, p.ID, j)
-				}
-			}
-			if mc, ok := m.(ModelConfig); ok {
-				if mc.ID != strings.TrimSpace(mc.ID) || mc.Name != strings.TrimSpace(mc.Name) || mc.URL != strings.TrimSpace(mc.URL) || mc.Authorization != strings.TrimSpace(mc.Authorization) || string(mc.APIType) != strings.TrimSpace(string(mc.APIType)) {
-					return fmt.Errorf("providers[%d] (%s): models[%d] must not have surrounding whitespace", i, p.ID, j)
-				}
-			}
-			if pmc, ok := m.(*ModelConfig); ok && pmc != nil {
-				if pmc.ID != strings.TrimSpace(pmc.ID) || pmc.Name != strings.TrimSpace(pmc.Name) || pmc.URL != strings.TrimSpace(pmc.URL) || pmc.Authorization != strings.TrimSpace(pmc.Authorization) || string(pmc.APIType) != strings.TrimSpace(string(pmc.APIType)) {
-					return fmt.Errorf("providers[%d] (%s): models[%d] must not have surrounding whitespace", i, p.ID, j)
-				}
-			}
-			if mp, ok := m.(map[string]any); ok {
-				for _, key := range []string{"id", "name", "url", "authorization", "api_type"} {
-					if v, ok := mp[key].(string); ok && v != strings.TrimSpace(v) {
-						return fmt.Errorf("providers[%d] (%s): models[%d] must not have surrounding whitespace", i, p.ID, j)
-					}
-				}
-			}
-			if ms, ok := m.(map[string]string); ok {
-				for _, key := range []string{"id", "name", "url", "authorization", "api_type"} {
-					if v, ok := ms[key]; ok && v != strings.TrimSpace(v) {
-						return fmt.Errorf("providers[%d] (%s): models[%d] must not have surrounding whitespace", i, p.ID, j)
-					}
-				}
-			}
-			id := ModelID(m)
-			if id == "" {
-				return fmt.Errorf("providers[%d] (%s): models[%d] must not be empty", i, p.ID, j)
-			}
-			mc := ToModelConfig(m)
-			if mc.APIType != "" {
-				switch mc.APIType {
-				case ApiTypeChatCompletions, ApiTypeMessages, ApiTypeResponses, ApiTypeSystemone, ApiTypeEmbeddings, ApiTypeModerations:
-				default:
-					return fmt.Errorf("providers[%d] (%s): models[%d]: unknown api_type: %s", i, p.ID, j, mc.APIType)
-				}
-			}
-			if mc.URL != "" {
-				u, err := url.ParseRequestURI(mc.URL)
-				if err != nil {
-					return fmt.Errorf("providers[%d] (%s): models[%d]: invalid url: %w", i, p.ID, j, err)
-				}
-				if u.Scheme != "http" && u.Scheme != "https" {
-					return fmt.Errorf("providers[%d] (%s): models[%d]: invalid url scheme: %s", i, p.ID, j, u.Scheme)
-				}
-			}
-		}
-		if apiType == ApiTypeChatCompletions {
-			if len(p.Models) == 0 {
-				return fmt.Errorf("providers[%d] (%s): chat provider must declare at least one model or \"*\"", i, p.ID)
-			}
-		}
-	}
-
-	// Reject duplicate model claims among chat-completion providers.
-	modelOwners := map[string]string{}
-	catchAllCount := 0
-	for _, p := range c.Providers {
-		apiType := p.APIType
-		if apiType == "" {
-			apiType = ApiTypeChatCompletions
-		}
-		if apiType != ApiTypeChatCompletions && apiType != ApiTypeSystemone {
-			continue
-		}
-		for _, m := range p.Models {
-			id := ModelID(m)
-			if id == "*" {
-				catchAllCount++
-				if catchAllCount > 1 {
-					return fmt.Errorf("multiple catch-all (\"*\") chat providers: %s", p.ID)
-				}
-				continue
-			}
-			if prev, ok := modelOwners[id]; ok {
-				return fmt.Errorf("model %q claimed by multiple providers: %s, %s", id, prev, p.ID)
-			}
-			modelOwners[id] = p.ID
 		}
 	}
 	return nil
