@@ -57,11 +57,19 @@ func New(cfg config.Config, logger *slog.Logger) (*Server, error) {
 	c := handlers.CloneConfig(cfg)
 	sharedCfg.Store(&c)
 
-	dbPath := cfg.Server.DBPath
-	if dbPath == "" {
-		dbPath = "gateway.db"
+	driver := cfg.Server.DBDriverResolved()
+	dsn := cfg.Server.DatabaseURL
+	if dsn == "" {
+		dsn = cfg.Server.DBPath
 	}
-	db, err := storage.OpenWithOptions(dbPath, storage.Options{
+	if dsn == "" {
+		if driver == "sqlite" {
+			dsn = "gateway.db"
+		} else {
+			return nil, errors.New("database url required for postgres")
+		}
+	}
+	db, err := storage.OpenWithDriver(driver, dsn, storage.Options{
 		HardenReadOnlyMain: cfg.Server.HardenReadOnlyMainEnabled(),
 	})
 	if err != nil {
