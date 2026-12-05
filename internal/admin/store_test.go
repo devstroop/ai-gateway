@@ -12,7 +12,7 @@ func TestStoreProviderRoundTripPreservesAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	s := NewStore(db)
 
 	p := config.ProviderConfig{
@@ -62,7 +62,7 @@ func TestStoreProviderUpdateAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	s := NewStore(db)
 
 	p := config.ProviderConfig{
