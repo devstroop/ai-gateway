@@ -18,7 +18,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/devstroop/ai-gateway/internal/admin"
 	"github.com/devstroop/ai-gateway/internal/config"
+	"github.com/devstroop/ai-gateway/internal/llm"
 	"github.com/devstroop/ai-gateway/internal/middleware"
 	"github.com/devstroop/ai-gateway/internal/proxy"
 	"github.com/devstroop/ai-gateway/internal/resilience"
@@ -29,13 +31,14 @@ const maxResponseBodyBytes = 100 * 1024 * 1024
 var errRequestBodyTooLarge = errors.New("request body too large")
 
 type ChatHandler struct {
-	Cfg       config.Config
-	SharedCfg *atomic.Pointer[config.Config]
-	Logger    *slog.Logger
-	Client    *http.Client
+	Cfg        config.Config
+	SharedCfg  *atomic.Pointer[config.Config]
+	Logger     *slog.Logger
+	Client     *http.Client
+	AdminStore *admin.Store
 }
 
-func NewChatHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger) *ChatHandler {
+func NewChatHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config], logger *slog.Logger, adminStore *admin.Store) *ChatHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -56,9 +59,10 @@ func NewChatHandler(cfg config.Config, sharedCfg *atomic.Pointer[config.Config],
 		DisableCompression:    true,
 	}
 	return &ChatHandler{
-		Cfg:       cfg,
-		SharedCfg: sharedCfg,
-		Logger:    logger,
+		Cfg:        cfg,
+		SharedCfg:  sharedCfg,
+		Logger:     logger,
+		AdminStore: adminStore,
 		Client: &http.Client{
 			Transport: transport,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -82,8 +86,17 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if h.AdminStore == nil {
+		writeError(w, http.StatusServiceUnavailable, "no_storage", "storage unavailable")
+		return
+	}
+	providers, err := h.AdminStore.GetProvidersAsConfig()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", "Failed to load providers")
+		return
+	}
 	hasChatProvider := false
-	for _, p := range cfg.EffectiveProviders() {
+	for _, p := range providers {
 		if p.APIType == "" || p.APIType == config.ApiTypeChatCompletions || p.APIType == config.ApiTypeSystemone {
 			hasChatProvider = true
 			break
@@ -180,7 +193,7 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	provider, ok := selectProvider(cfg, routeModel)
+	provider, ok := selectProvider(providers, routeModel)
 	if !ok {
 		writeError(w, http.StatusNotImplemented, "not_configured", "No provider configured")
 		return
@@ -246,7 +259,16 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Inbound transform: normalize reasoning, inject defaults, strip requested fields.
+	// Inbound transform: normalize reasoning, inject defaults, strip unsupported fields
+	resolveModel := func(model string) string {
+		return routeModel
+	}
+	bodyStr, err := llm.TransformRequestBody(string(body), routeModel, resolveModel)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Failed to transform request")
+		return
+	}
+	body = []byte(bodyStr)
 
 	target := upstreamURL
 	if r.URL.RawQuery != "" {
@@ -489,8 +511,7 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func selectProvider(cfg config.Config, model string) (config.ProviderConfig, bool) {
-	providers := cfg.EffectiveProviders()
+func selectProvider(providers []config.ProviderConfig, model string) (config.ProviderConfig, bool) {
 	if len(providers) == 0 {
 		return config.ProviderConfig{}, false
 	}
