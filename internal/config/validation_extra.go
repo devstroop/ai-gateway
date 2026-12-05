@@ -99,8 +99,7 @@ func ValidateProviders(providers []ProviderConfig) error {
 		}
 	}
 
-	// Reject duplicate model claims among chat-completion providers.
-	modelOwners := map[string]string{}
+	// Only validate catch-all provider count; multiple providers may offer the same model.
 	catchAllCount := 0
 	for _, p := range providers {
 		apiType := p.APIType
@@ -119,10 +118,6 @@ func ValidateProviders(providers []ProviderConfig) error {
 				}
 				continue
 			}
-			if prev, ok := modelOwners[id]; ok {
-				return fmt.Errorf("model %q claimed by multiple providers: %s, %s", id, prev, p.ID)
-			}
-			modelOwners[id] = p.ID
 		}
 	}
 	return nil
