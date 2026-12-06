@@ -4,6 +4,8 @@
 # image from source, runs a local Postgres service, mounts the repository
 # read-write, forces debug logging, and disables auto-restart.
 #
+# Configuration is loaded from stack.env (copy stack.env.example if needed).
+#
 # For a SQLite backend use docker-compose.sqlite.yml (or docker-compose.yml) instead.
 # For production use docker-compose.prod.yml instead.
 
@@ -11,14 +13,14 @@ services:
   postgres:
     image: postgres:16
     container_name: ai-gateway-dev-postgres
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB}
+    # Runtime configuration is loaded from stack.env, matching the app service
+    # so both containers share a single source of truth.
+    env_file:
+      - stack.env
     volumes:
       - ai-gateway-dev-pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -30,14 +32,13 @@ services:
       dockerfile: Dockerfile
       target: dev
     container_name: ai-gateway-dev-postgres-app
+    env_file:
+      - stack.env
     ports:
       - "${PORT:-8080}:8080"
     environment:
       CONFIG_PATH: ${GATEWAY_CONFIG_CONTAINER_PATH:-/app/config.example.toml}
-      GATEWAY_DB_DRIVER: postgres
-      # NOTE: the password is embedded in this URL and visible via `docker inspect`.
-      # Override GATEWAY_DATABASE_URL in the environment for stricter secrecy.
-      GATEWAY_DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
+      # Dev intentionally forces debug logging; this overrides LOG_LEVEL in stack.env.
       LOG_LEVEL: debug
       DEV_MODE: ${DEV_MODE:?DEV_MODE=1 must be set (e.g., DEV_MODE=1 docker compose up --build)}
     volumes:

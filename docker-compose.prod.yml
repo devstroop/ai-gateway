@@ -4,10 +4,12 @@
 # with an explanatory message if either is missing, rather than starting with
 # an empty image tag or a malformed volume mount.
 #
-# A PostgreSQL password is also required via POSTGRES_PASSWORD.
+# Runtime configuration (POSTGRES_*, GATEWAY_DATABASE_URL, ...) is loaded from
+# stack.env. Copy stack.env.example to stack.env and fill in real values
+# (especially POSTGRES_PASSWORD and GATEWAY_DATABASE_URL) before deploying.
 #
 #   AI_GATEWAY_VERSION=1.2.3 CONFIG_PATH=/path/to/config.toml \
-#     POSTGRES_PASSWORD=change-me docker compose -f docker-compose.prod.yml up -d
+#     docker compose -f docker-compose.prod.yml up -d
 #
 # Run `make check-prod` to pre-flight AI_GATEWAY_VERSION and CONFIG_PATH before
 # deploying. See the "Docker" section of README.md for details.
@@ -16,14 +18,13 @@ services:
   postgres:
     image: postgres:16
     container_name: ai-gateway-postgres
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
-      POSTGRES_DB: ${POSTGRES_DB}
+    # Runtime configuration is loaded from stack.env, matching the app service.
+    env_file:
+      - stack.env
     volumes:
       - ai-gateway-postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -34,21 +35,17 @@ services:
     # deployments are reproducible.
     image: ghcr.io/devstroop/ai-gateway:${AI_GATEWAY_VERSION:?AI_GATEWAY_VERSION is required (set it to a pinned release tag like 1.2.3, not a floating tag such as latest)}
     container_name: ai-gateway
+    # Runtime configuration is loaded from stack.env. Compose does not
+    # re-validate these values: run `make check-stack` (or `make check-prod`)
+    # before `docker compose up` so missing/invalid values fail fast.
+    # To inject values from a secrets manager, populate stack.env (or pass
+    # `--env-file`) before running Compose; env_file remains the source of truth.
+    env_file:
+      - stack.env
     ports:
       - "${PORT:-8080}:8080"
     environment:
       CONFIG_PATH: /etc/ai-gateway/config.toml
-      GATEWAY_DB_DRIVER: postgres
-      # NOTE: POSTGRES_PASSWORD is interpolated into the URL below, so it is
-      # visible via `docker inspect` / process listings. For stricter secrecy,
-      # unset POSTGRES_PASSWORD interpolation by providing a full
-      # GATEWAY_DATABASE_URL via the environment (e.g. from a secrets manager)
-      # and point POSTGRES_PASSWORD at the same value out-of-band.
-      # sslmode=prefer attempts TLS and falls back to plaintext for the bundled
-      # Postgres (which ships without TLS). For a managed/external Postgres,
-      # override GATEWAY_DATABASE_URL with sslmode=require (or verify-full).
-      GATEWAY_DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB}?sslmode=prefer
-      LOG_LEVEL: ${LOG_LEVEL:-info}
     volumes:
       # CONFIG_PATH is the path ON THE HOST. A relative path is resolved by
       # Docker Compose against the project directory (the directory containing
