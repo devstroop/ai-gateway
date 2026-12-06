@@ -1,33 +1,53 @@
-# Production configuration.
+# Production configuration (PostgreSQL backend).
 #
 # AI_GATEWAY_VERSION and CONFIG_PATH are both mandatory. Compose fails fast
 # with an explanatory message if either is missing, rather than starting with
 # an empty image tag or a malformed volume mount.
 #
-#   AI_GATEWAY_VERSION=1.2.3 CONFIG_PATH=/path/to/config.toml \
-#     docker compose -f docker-compose.prod.yml up -d
+# A PostgreSQL password is also required via POSTGRES_PASSWORD.
 #
-# Run `make check-prod` to pre-flight both values before deploying.
-# See the "Docker" section of README.md for details.
+#   AI_GATEWAY_VERSION=1.2.3 CONFIG_PATH=/path/to/config.toml \
+#     POSTGRES_PASSWORD=change-me docker compose -f docker-compose.prod.yml up -d
+#
+# Run `make check-prod` to pre-flight AI_GATEWAY_VERSION and CONFIG_PATH before
+# deploying. See the "Docker" section of README.md for details.
 
 services:
+  postgres:
+    image: postgres:16
+    container_name: ai-gateway-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - ai-gateway-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
   ai-gateway:
     # Pinned tag — there is deliberately no `latest` fallback, so production
     # deployments are reproducible.
-    #
-    # ⚠️  The image tag is NOT validated for format by Compose itself.
-    #     Use `make check-prod AI_GATEWAY_VERSION=... CONFIG_PATH=...` to
-    #     enforce a pinned release tag (X.Y.Z[-suffix], no 'v' prefix)
-    #     before deploying. Running Compose directly with a floating tag
-    #     (latest, main, X.Y) will start successfully but defeats the
-    #     reproducibility guarantee.
     image: ghcr.io/devstroop/ai-gateway:${AI_GATEWAY_VERSION:?AI_GATEWAY_VERSION is required (set it to a pinned release tag like 1.2.3, not a floating tag such as latest)}
     container_name: ai-gateway
     ports:
       - "${PORT:-8080}:8080"
     environment:
       CONFIG_PATH: /etc/ai-gateway/config.toml
-      GATEWAY_DB_PATH: /data/gateway.db
+      GATEWAY_DB_DRIVER: postgres
+      # NOTE: POSTGRES_PASSWORD is interpolated into the URL below, so it is
+      # visible via `docker inspect` / process listings. For stricter secrecy,
+      # unset POSTGRES_PASSWORD interpolation by providing a full
+      # GATEWAY_DATABASE_URL via the environment (e.g. from a secrets manager)
+      # and point POSTGRES_PASSWORD at the same value out-of-band.
+      # sslmode=prefer attempts TLS and falls back to plaintext for the bundled
+      # Postgres (which ships without TLS). For a managed/external Postgres,
+      # override GATEWAY_DATABASE_URL with sslmode=require (or verify-full).
+      GATEWAY_DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB}?sslmode=prefer
       LOG_LEVEL: ${LOG_LEVEL:-info}
     volumes:
       # CONFIG_PATH is the path ON THE HOST. A relative path is resolved by
@@ -35,15 +55,11 @@ services:
       # this file), NOT the shell's working directory. Both relative and
       # absolute paths must resolve (after symlink resolution) to a location
       # inside the project directory (not the project directory itself).
-      #   - use a relative path from the project directory, OR
-      #   - use an absolute path that resolves inside the project directory, OR
-      #   - use `make check-prod` which validates the path correctly.
-      #
-      # Note: this is NOT the same variable as GATEWAY_CONFIG_CONTAINER_PATH
-      # in docker-compose.yml, which is a path INSIDE the container.
       - ${CONFIG_PATH:?CONFIG_PATH is required and must point to a production config file}:/etc/ai-gateway/config.toml:ro
-      - ai-gateway-data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:
-  ai-gateway-data:
+  ai-gateway-postgres-data:

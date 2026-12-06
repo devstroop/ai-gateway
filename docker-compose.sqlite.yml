@@ -1,0 +1,37 @@
+# ⚠️  DEVELOPMENT ONLY — SQLite backend.
+#
+# Development compose file using the SQLite database backend. Builds the image
+# from source, mounts the repository read-write, persists the database in a
+# named volume, forces debug logging, and disables auto-restart.
+#
+# For a PostgreSQL backend use docker-compose.postgres.yml instead.
+# For production use docker-compose.prod.yml instead.
+
+services:
+  ai-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: dev
+    container_name: ai-gateway-dev-sqlite
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      CONFIG_PATH: ${GATEWAY_CONFIG_CONTAINER_PATH:-/app/config.example.toml}
+      GATEWAY_DB_DRIVER: sqlite
+      GATEWAY_DB_PATH: /data/gateway.db
+      LOG_LEVEL: debug
+      DEV_MODE: ${DEV_MODE:?DEV_MODE=1 must be set (e.g., DEV_MODE=1 docker compose up --build)}
+    volumes:
+      - .:/app
+      - ai-gateway-go-mod-cache:/go/pkg/mod
+      - ai-gateway-go-build-cache:/root/.cache/go-build
+      - ai-gateway-dev-data:/data
+    working_dir: /app
+    command: go run ./cmd/server
+    restart: "no"
+
+volumes:
+  ai-gateway-go-mod-cache:
+  ai-gateway-go-build-cache:
+  ai-gateway-dev-data:
