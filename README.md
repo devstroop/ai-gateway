@@ -231,7 +231,7 @@ docker rm -f ai-gateway 2>/dev/null || true
 # CONFIG_PATH is a path ON THE HOST — use a relative path from the project
 # directory or an absolute path. This example uses a local config.toml.
 AI_GATEWAY_VERSION=1.2.3 CONFIG_PATH=./config.toml \
-  docker compose -f docker-compose.prod.yml up -d
+  docker compose --env-file stack.env -f docker-compose.prod.yml up -d
 ```
 
 `docker compose down` removes containers and networks but **not** named
@@ -265,9 +265,9 @@ docker rm -f ai-gateway
 > accepts any non-empty value. All examples below use the convention.
 
 ```bash
-DEV_MODE=1 docker compose up --build
+DEV_MODE=1 docker compose --env-file stack.env up --build
 # or with custom port:
-DEV_MODE=1 PORT=9090 docker compose up --build
+DEV_MODE=1 PORT=9090 docker compose --env-file stack.env up --build
 ```
 
 - Source code is mounted at `/app` for live editing
@@ -280,7 +280,7 @@ DEV_MODE=1 PORT=9090 docker compose up --build
 
   ```bash
   cp config.example.toml config.toml
-  DEV_MODE=1 GATEWAY_CONFIG_CONTAINER_PATH=/app/config.toml docker compose up --build
+  DEV_MODE=1 GATEWAY_CONFIG_CONTAINER_PATH=/app/config.toml docker compose --env-file stack.env up --build
   ```
 
   `GATEWAY_CONFIG_CONTAINER_PATH` is the path **inside** the container; the
@@ -292,7 +292,7 @@ DEV_MODE=1 PORT=9090 docker compose up --build
 
 ```bash
 AI_GATEWAY_VERSION=1.2.3 CONFIG_PATH=./config.toml \
-  docker compose -f docker-compose.prod.yml up -d
+  docker compose --env-file stack.env -f docker-compose.prod.yml up -d
 ```
 
 > ⚠️ **The version format is only validated by `make check-prod`.** Running
@@ -328,6 +328,12 @@ Pre-flight the required values before deploying:
 ```bash
 make check-prod AI_GATEWAY_VERSION=1.2.3 CONFIG_PATH=./config.toml
 ```
+
+`make check-prod` also runs `make check-stack`, which validates that
+`stack.env` exists and defines the required database variables (including
+`GATEWAY_DB_DRIVER`) with a consistent `POSTGRES_PASSWORD` /
+`GATEWAY_DATABASE_URL`. Running `docker compose ... up` directly does **not**
+re-validate `stack.env`, so always run the pre-flight check first.
 
 This verifies that `AI_GATEWAY_VERSION` is set and is a pinned release tag,
 that `CONFIG_PATH` points to an existing readable file (inside the project
