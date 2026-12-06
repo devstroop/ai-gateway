@@ -1,4 +1,4 @@
-.PHONY: build test lint run check-prod check-dev
+.PHONY: build test lint run check-prod check-dev check-stack
 
 # Variables consumed by docker-compose.prod.yml.
 # Do NOT export CONFIG_PATH globally — it leaks into `docker compose config`
@@ -45,7 +45,7 @@ run:
 #
 # The image reference is read back from the compose file itself, so this
 # always validates exactly the image that would be deployed.
-check-prod:
+check-prod: check-stack
 	set -eu -o pipefail
 	command -v python3 >/dev/null 2>&1 || { echo "python3 is required for pre-flight checks"; exit 1; }
 	command -v docker >/dev/null 2>&1 || { echo "docker is required for pre-flight checks"; exit 1; }
@@ -137,7 +137,7 @@ check-prod:
 # exists on the host (under the repo mount). The repo mount target is hard-coded
 # to /app (the mount point defined in docker-compose.yml).
 # Also validates DEV_MODE is set and non-empty (matching compose guard behavior).
-check-dev:
+check-dev: check-stack
 	set -eu -o pipefail
 	command -v python3 >/dev/null 2>&1 || { echo "python3 is required for pre-flight checks"; exit 1; }
 	command -v docker >/dev/null 2>&1 || { echo "docker is required for pre-flight checks"; exit 1; }
@@ -166,3 +166,7 @@ check-dev:
 		fi
 	fi
 	echo "ok: dev config file exists at $$HOST_PATH"
+
+# Validate that stack.env exists and defines the required database variables.
+check-stack:
+	set -eu -o pipefail; test -f stack.env || { echo "stack.env not found; copy stack.env.example to stack.env"; exit 1; }; command -v python3 >/dev/null 2>&1 || { echo "python3 is required for pre-flight checks"; exit 1; }; python3 -c $$'import sys\npath="stack.env"\nrequired=["GATEWAY_DB_DRIVER","POSTGRES_USER","POSTGRES_PASSWORD","POSTGRES_DB","GATEWAY_DATABASE_URL","LOG_LEVEL"]\nvals={}\nfor line in open(path):\n    s=line.strip()\n    if not s or s.startswith("#"): continue\n    if "=" not in s:\n        print("invalid line in stack.env:", s); sys.exit(1)\n    k,v=s.split("=",1)\n    k=k.strip(); v=v.strip()\n    if len(v)>=2 and v[0] in chr(34)+chr(39) and v[0]==v[-1]:\n        v=v[1:-1]\n    vals[k]=v\nfor k in required:\n    if not vals.get(k):\n        print("missing required stack.env variable:", k); sys.exit(1)\nfrom urllib.parse import urlparse, unquote\nparsed=urlparse(vals["GATEWAY_DATABASE_URL"])\ngot=parsed.password\ngot="" if got is None else got\npw=vals["POSTGRES_PASSWORD"]\nif got != pw and unquote(got) != pw:\n    print("GATEWAY_DATABASE_URL password must match POSTGRES_PASSWORD"); sys.exit(1)\nif (parsed.username or "") != vals["POSTGRES_USER"]:\n    print("GATEWAY_DATABASE_URL username must match POSTGRES_USER"); sys.exit(1)\ndb=parsed.path.lstrip("/")\nif db and db != vals["POSTGRES_DB"]:\n    print("GATEWAY_DATABASE_URL database must match POSTGRES_DB"); sys.exit(1)\nprint("ok: stack.env defines required variables")'
