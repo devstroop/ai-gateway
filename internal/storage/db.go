@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -11,12 +12,29 @@ import (
 	"strings"
 	"sync"
 
+	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 )
 
+// DB wraps *sql.DB. The field is embedded (anonymous) so convenience methods
+// (Ping, Close, pool tuning, Stats, BeginTx, ...) stay promoted, but it is
+// unexported (sqlDB) so external callers cannot reach the raw *sql.DB and
+// bypass placeholder rebinding. SQL-executing methods (Exec, Query, QueryRow,
+// Prepare and their Context variants) are overridden on *DB and *Tx to rebind
+// '?' -> '$n' for Postgres, so callers must use those rather than reaching
+// through the embedded field.
+type sqlDB = *sql.DB
+
 type DB struct {
-	*sql.DB
+	sqlDB
+	Driver string
 }
+
+// Close releases the underlying connection pool.
+func (db *DB) Close() error { return db.sqlDB.Close() }
+
+// Ping verifies the connection is alive.
+func (db *DB) Ping() error { return db.sqlDB.Ping() }
 
 // dsnInfo describes the on-disk target of a SQLite DSN.
 type dsnInfo struct {
@@ -416,12 +434,31 @@ func Open(path string) (*DB, error) {
 // OpenWithOptions opens the SQLite database at path, hardening file
 // permissions according to opts.
 func OpenWithOptions(path string, opts Options) (*DB, error) {
-	if path == "" {
-		path = "gateway.db"
+	return OpenWithDriver("sqlite", path, opts)
+}
+
+// OpenWithDriver opens a database using the given driver ("sqlite" or
+// "postgres"). For sqlite, path is a file path or "file:" DSN; for postgres,
+// path is a connection URL/string.
+func OpenWithDriver(driver, path string, opts Options) (*DB, error) {
+	driver = strings.TrimSpace(strings.ToLower(driver))
+	if driver == "" {
+		driver = "sqlite"
 	}
+	if path == "" {
+		if driver == "sqlite" {
+			path = "gateway.db"
+		} else {
+			return nil, errors.New("database url required for postgres")
+		}
+	}
+	if driver == "postgres" {
+		return openPostgres(path)
+	}
+	// sqlite path below
+	info := parseDSN(path)
 	// Determine the on-disk target (if any) so we can harden permissions
 	// without mutating process-global state like the umask.
-	info := parseDSN(path)
 	if info.hasFile {
 		if err := hardenPath(info.path, info.readOnly); err != nil {
 			return nil, err
@@ -491,8 +528,285 @@ func OpenWithOptions(path string, opts Options) (*DB, error) {
 			hardenReadOnly(info.path, opts.HardenReadOnlyMain)
 		}
 	}
-	return &DB{DB: db}, nil
+	return &DB{sqlDB: db, Driver: "sqlite"}, nil
 }
+
+func openPostgres(dsn string) (*DB, error) {
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open postgres: %w", err)
+	}
+	db.SetMaxOpenConns(10)
+	db.SetMaxIdleConns(5)
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping postgres: %w", err)
+	}
+	wrapped := &DB{sqlDB: db, Driver: "postgres"}
+	if err := wrapped.migratePostgres(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return wrapped, nil
+}
+
+// migratePostgres creates the schema on Postgres. Mirrors migrate() but uses
+// Postgres-compatible DDL and skips the SQLite-only legacy backfill.
+//
+// Table set must stay in parity with migrate() (runtime_settings, admin_users,
+// models, admin_api_keys, setup_state, providers); verified by
+// TestMigrationTableParity (storage) when TEST_DATABASE_URL is set.
+func (db *DB) migratePostgres() error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS runtime_settings (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS admin_users (
+			username TEXT PRIMARY KEY,
+			password_hash TEXT NOT NULL,
+			role TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS models (
+			id TEXT PRIMARY KEY,
+			data TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS admin_api_keys (
+			name TEXT PRIMARY KEY,
+			key_hash TEXT NOT NULL UNIQUE,
+			role TEXT NOT NULL,
+			owner TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS setup_state (id INTEGER PRIMARY KEY CHECK (id = 1), done INTEGER NOT NULL DEFAULT 0);`,
+		`INSERT INTO setup_state (id, done) VALUES (1, 0) ON CONFLICT (id) DO NOTHING;`,
+		`CREATE TABLE IF NOT EXISTS providers (
+			id TEXT PRIMARY KEY,
+			data TEXT NOT NULL,
+			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+		);`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			return fmt.Errorf("migrate postgres: %w", err)
+		}
+	}
+	return nil
+}
+
+// Rebind converts "?" placeholders to driver-specific form. No-op for sqlite.
+func (db *DB) Rebind(q string) string {
+	if db == nil || db.Driver != "postgres" {
+		return q
+	}
+	return rebindPostgres(q)
+}
+
+// rebindPostgres converts "?" placeholders to "$1, $2, ..." for postgres,
+// leaving "?" inside string literals, quoted identifiers, and SQL comments
+// untouched.
+func rebindPostgres(q string) string {
+	var b strings.Builder
+	n := 0
+	i := 0
+	for i < len(q) {
+		// Line comment: -- ... EOL
+		if i+1 < len(q) && q[i] == '-' && q[i+1] == '-' {
+			j := strings.IndexByte(q[i:], '\n')
+			if j < 0 {
+				b.WriteString(q[i:])
+				i = len(q)
+				continue
+			}
+			b.WriteString(q[i : i+j+1])
+			i += j + 1
+			continue
+		}
+		// Block comment: /* ... */
+		if i+1 < len(q) && q[i] == '/' && q[i+1] == '*' {
+			j := strings.Index(q[i:], "*/")
+			if j < 0 {
+				b.WriteString(q[i:])
+				i = len(q)
+				continue
+			}
+			b.WriteString(q[i : i+j+2])
+			i += j + 2
+			continue
+		}
+		// Dollar-quoted string: $tag$ ... $tag$
+		if q[i] == '$' {
+			if tag, ok := readDollarTag(q, i); ok {
+				end := strings.Index(q[i+len(tag):], tag)
+				if end >= 0 {
+					b.WriteString(q[i : i+len(tag)+end+len(tag)])
+					i += len(tag) + end + len(tag)
+					continue
+				}
+				// No closing tag: treat the '$' as a literal and advance.
+				b.WriteByte(q[i])
+				i++
+				continue
+			}
+		}
+		// Double-quoted identifier: "..." with "" escape.
+		if q[i] == '"' {
+			b.WriteByte(q[i])
+			i++
+			for i < len(q) {
+				b.WriteByte(q[i])
+				if q[i] == '"' {
+					if i+1 < len(q) && q[i+1] == '"' {
+						b.WriteByte(q[i+1])
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Single-quoted string: '...' with '' escape.
+		if q[i] == '\'' {
+			b.WriteByte(q[i])
+			i++
+			for i < len(q) {
+				b.WriteByte(q[i])
+				if q[i] == '\'' {
+					if i+1 < len(q) && q[i+1] == '\'' {
+						b.WriteByte(q[i+1])
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if q[i] == '?' {
+			n++
+			b.WriteByte('$')
+			b.WriteString(itoa(n))
+			i++
+			continue
+		}
+		b.WriteByte(q[i])
+		i++
+	}
+	return b.String()
+}
+
+// readDollarTag reads a dollar-quote tag starting at i (e.g. $$ or $foo$).
+// Returns the full tag (including both $) and true if valid.
+func readDollarTag(q string, i int) (string, bool) {
+	if i >= len(q) || q[i] != '$' {
+		return "", false
+	}
+	j := i + 1
+	for j < len(q) && (isIdentChar(q[j])) {
+		j++
+	}
+	if j < len(q) && q[j] == '$' && j > i {
+		return q[i : j+1], true
+	}
+	// $$ case
+	if i+1 < len(q) && q[i+1] == '$' {
+		return "$$", true
+	}
+	return "", false
+}
+
+func isIdentChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var digits []byte
+	for n > 0 {
+		digits = append([]byte{byte('0' + n%10)}, digits...)
+		n /= 10
+	}
+	return string(digits)
+}
+
+// Exec/Query/QueryRow overrides apply placeholder rebinding automatically.
+func (db *DB) Exec(query string, args ...any) (sql.Result, error) {
+	return db.sqlDB.Exec(db.Rebind(query), args...)
+}
+func (db *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return db.sqlDB.ExecContext(ctx, db.Rebind(query), args...)
+}
+func (db *DB) Query(query string, args ...any) (*sql.Rows, error) {
+	return db.sqlDB.Query(db.Rebind(query), args...)
+}
+func (db *DB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return db.sqlDB.QueryContext(ctx, db.Rebind(query), args...)
+}
+func (db *DB) QueryRow(query string, args ...any) *sql.Row {
+	return db.sqlDB.QueryRow(db.Rebind(query), args...)
+}
+func (db *DB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return db.sqlDB.QueryRowContext(ctx, db.Rebind(query), args...)
+}
+func (db *DB) Prepare(query string) (*sql.Stmt, error) {
+	return db.sqlDB.Prepare(db.Rebind(query))
+}
+func (db *DB) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+	return db.sqlDB.PrepareContext(ctx, db.Rebind(query))
+}
+
+// Begin starts a transaction whose Exec/Query/QueryRow statements are rebound
+// automatically, so callers never have to call Rebind by hand.
+func (db *DB) Begin() (*Tx, error) {
+	return db.BeginTx(context.Background(), nil)
+}
+
+// BeginTx is the context-aware variant of Begin; it also returns a *Tx so
+// placeholders are rebound.
+func (db *DB) BeginTx(ctx context.Context, opts *sql.TxOptions) (*Tx, error) {
+	tx, err := db.sqlDB.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &Tx{tx: tx, db: db}, nil
+}
+
+// Tx wraps *sql.Tx and applies placeholder rebinding automatically.
+type Tx struct {
+	tx *sql.Tx
+	db *DB
+}
+
+func (t *Tx) Exec(query string, args ...any) (sql.Result, error) {
+	return t.tx.Exec(t.db.Rebind(query), args...)
+}
+func (t *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return t.tx.ExecContext(ctx, t.db.Rebind(query), args...)
+}
+func (t *Tx) Query(query string, args ...any) (*sql.Rows, error) {
+	return t.tx.Query(t.db.Rebind(query), args...)
+}
+func (t *Tx) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return t.tx.QueryContext(ctx, t.db.Rebind(query), args...)
+}
+func (t *Tx) QueryRow(query string, args ...any) *sql.Row {
+	return t.tx.QueryRow(t.db.Rebind(query), args...)
+}
+func (t *Tx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return t.tx.QueryRowContext(ctx, t.db.Rebind(query), args...)
+}
+func (t *Tx) Prepare(query string) (*sql.Stmt, error) {
+	return t.tx.Prepare(t.db.Rebind(query))
+}
+func (t *Tx) Commit() error   { return t.tx.Commit() }
+func (t *Tx) Rollback() error { return t.tx.Rollback() }
 
 func migrate(db *sql.DB) error {
 	tx, err := db.Begin()
@@ -617,5 +931,3 @@ func migrate(db *sql.DB) error {
 	}
 	return nil
 }
-
-func (db *DB) Close() error { return db.DB.Close() }

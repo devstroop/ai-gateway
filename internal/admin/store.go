@@ -17,6 +17,8 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/devstroop/ai-gateway/internal/config"
 	"github.com/devstroop/ai-gateway/internal/storage"
 )
@@ -61,6 +63,39 @@ type AuditEntry struct {
 }
 
 var ErrSetupComplete = errors.New("setup already completed")
+
+// isUniqueViolation reports whether err is a unique/primary-key constraint
+// violation, across SQLite and Postgres.
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	// Postgres: SQLSTATE 23505 (unique_violation). storage methods return the
+	// driver error (or wrap with %w), so errors.As can unwrap to *pgconn.PgError.
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	// SQLite (modernc driver) reports "constraint failed: UNIQUE constraint
+	// failed: ..." / "PRIMARY KEY constraint failed: ...".
+	if strings.Contains(msg, "unique constraint failed") ||
+		strings.Contains(msg, "primary key constraint failed") ||
+		strings.Contains(msg, "constraint failed: unique") ||
+		strings.Contains(msg, "constraint failed: primary key") {
+		return true
+	}
+	// Conservative fallback for other drivers/wrappers. Includes the
+	// driver-specific phrasings used by SQLite/Postgres/MySQL plus the
+	// broader phrases that appear in their error messages.
+	if strings.Contains(msg, "duplicate key") ||
+		strings.Contains(msg, "duplicate entry") ||
+		strings.Contains(msg, "unique constraint") ||
+		strings.Contains(msg, "primary key constraint") {
+		return true
+	}
+	return false
+}
 
 type Store struct {
 	db                 *storage.DB
@@ -275,7 +310,7 @@ func (s *Store) CreateApiKey(name, role, owner string) (string, error) {
 	sum := sha256.Sum256([]byte(secret))
 	hash := "sha256:" + hex.EncodeToString(sum[:])
 	if err := s.db.CreateAdminApiKey(name, hash, role, owner); err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "unique") || strings.Contains(strings.ToLower(err.Error()), "primary key") {
+		if isUniqueViolation(err) {
 			return "", errors.New("key already exists")
 		}
 		return "", err
@@ -319,7 +354,7 @@ func (s *Store) CreateCustomModel(m storage.AdminModel) error {
 		return errors.New("model id required")
 	}
 	if err := s.db.CreateAdminModel(m); err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "unique") || strings.Contains(strings.ToLower(err.Error()), "primary key") {
+		if isUniqueViolation(err) {
 			return errors.New("model already exists")
 		}
 		return err
@@ -590,7 +625,7 @@ func (s *Store) CreateUser(username, password, role string) error {
 		return err
 	}
 	if err := s.db.CreateAdminUser(username, string(hash), role); err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "unique") || strings.Contains(strings.ToLower(err.Error()), "primary key") {
+		if isUniqueViolation(err) {
 			return errors.New("user already exists")
 		}
 		return err

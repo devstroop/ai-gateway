@@ -16,17 +16,42 @@ type ServerConfig struct {
 	Host        string   `toml:"host"`
 	Port        int      `toml:"port"`
 	CORSOrigins []string `toml:"cors_origins"`
-	// DBPath is the SQLite database path. Empty means "gateway.db".
+	// DBDriver selects the database backend: "sqlite" (default) or "postgres".
+	DBDriver string `toml:"db_driver"`
+	// DatabaseURL is the connection string for the selected driver. For sqlite
+	// it may be a file path or a "file:" DSN; for postgres a "postgres://" URL.
+	// When empty, DBPath is used for sqlite (backward compatibility).
+	DatabaseURL string `toml:"database_url"`
+	// DBPath is the SQLite database path. Empty means "gateway.db". Retained for
+	// backward compatibility; prefer DatabaseURL for new configurations.
 	DBPath string `toml:"db_path"`
 	// HardenReadOnlyMain clears the world-write bit on the main database file
 	// when opening a read-only DSN. Off by default: a read-only open must not
 	// modify a shared database, which may be intentionally world-writable.
+	// Only meaningful for sqlite; ignored for postgres.
 	//
 	// It is a pointer so "unset" is distinguishable from an explicit false: a
 	// caller that deliberately disables hardening (a --harden-readonly-main=false
 	// flag, a test, an embedder) must not be overridden by the environment.
 	// Use HardenReadOnlyMainEnabled to read it.
 	HardenReadOnlyMain *bool `toml:"harden_readonly_main"`
+}
+
+// DBDriverResolved returns the effective driver, inferring from DatabaseURL/DBPath
+// when DBDriver is empty.
+func (s ServerConfig) DBDriverResolved() string {
+	d := strings.TrimSpace(strings.ToLower(s.DBDriver))
+	if d != "" {
+		return d
+	}
+	url := strings.TrimSpace(s.DatabaseURL)
+	if url == "" {
+		url = strings.TrimSpace(s.DBPath)
+	}
+	if strings.HasPrefix(url, "postgres://") || strings.HasPrefix(url, "postgresql://") {
+		return "postgres"
+	}
+	return "sqlite"
 }
 
 // HardenReadOnlyMainEnabled reports whether read-only main-file hardening is
@@ -441,8 +466,20 @@ func Default() Config {
 // this only changes which default applies.
 func (c *Config) ApplyDBEnvDefaults() ([]string, error) {
 	var warnings []string
+	if c.Server.DBDriver == "" {
+		if v := os.Getenv("GATEWAY_DB_DRIVER"); v != "" {
+			c.Server.DBDriver = v
+		}
+	}
+	if c.Server.DatabaseURL == "" {
+		if v := os.Getenv("GATEWAY_DATABASE_URL"); v != "" {
+			c.Server.DatabaseURL = v
+		}
+	}
 	if c.Server.DBPath == "" {
-		c.Server.DBPath = os.Getenv("GATEWAY_DB_PATH")
+		if v := os.Getenv("GATEWAY_DB_PATH"); v != "" {
+			c.Server.DBPath = v
+		}
 	}
 	v := os.Getenv("GATEWAY_DB_HARDEN_READONLY_MAIN")
 	if v == "" {
@@ -527,6 +564,16 @@ func Load(path string) (Config, error) {
 		}
 		cfg.Server.CORSOrigins = out
 	}
+	// Env vars override config-file values (env beats TOML), consistent with
+	// the pre-existing GATEWAY_DB_PATH/GATEWAY_DB_HARDEN_READONLY_MAIN handling.
+	// ApplyDBEnvDefaults (used by callers that bypass Load) only fills empty
+	// fields, so it never clobbers an explicit value.
+	if v := os.Getenv("GATEWAY_DB_DRIVER"); v != "" {
+		cfg.Server.DBDriver = v
+	}
+	if v := os.Getenv("GATEWAY_DATABASE_URL"); v != "" {
+		cfg.Server.DatabaseURL = v
+	}
 	if v := os.Getenv("GATEWAY_DB_PATH"); v != "" {
 		cfg.Server.DBPath = v
 	}
@@ -576,6 +623,11 @@ func (c Config) Validate() error {
 		if k != strings.TrimSpace(k) || v != strings.TrimSpace(v) {
 			return fmt.Errorf("model_map key/value must not have surrounding whitespace")
 		}
+	}
+	switch c.Server.DBDriverResolved() {
+	case "sqlite", "postgres":
+	default:
+		return fmt.Errorf("invalid db_driver: %s", c.Server.DBDriver)
 	}
 	return nil
 }
